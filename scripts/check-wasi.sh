@@ -70,7 +70,8 @@ if command -v wasm-tools >/dev/null 2>&1; then
 fi
 
 if command -v wasmtime >/dev/null 2>&1; then
-  echo "==> 4b. Execute live Wasmtime HTTP & SSE streaming smoke test"
+  echo "==> 4b. Execute live Wasmtime HTTP, ETag 304, Multipart binary upload & SSE streaming smoke test"
+  python3 -c 'import sys; open(sys.argv[1],"wb").write(b"\x89PNG\x00\xff")' "$TMP_DIR/sample.png"
   WT_PORT="${CALCIT_WEB_WASMTIME_PORT:-18792}"
   wasmtime serve --addr "127.0.0.1:$WT_PORT" "$TMP_DIR/calcit-web-demo-http.wasm" >"$TMP_DIR/wasmtime-serve.log" 2>&1 &
   WT_PID=$!
@@ -94,6 +95,29 @@ if command -v wasmtime >/dev/null 2>&1; then
     exit 1
   fi
 
+  WT_304="$(curl -sS -o /dev/null -w "%{http_code}" -H 'If-None-Match: "health-v1"' "http://127.0.0.1:$WT_PORT/health")"
+  [[ "$WT_304" == "304" ]]
+
+  WT_UPLOAD_OUT="$(curl -fsS -X POST \
+    -F "title=你好 Multipart" \
+    -F "file=@$TMP_DIR/sample.png;type=image/png;filename=sample.png" \
+    "http://127.0.0.1:$WT_PORT/api/upload")"
+  python3 -c '
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["ok"] is True, doc
+assert doc["part_count"] == 2, doc
+assert doc["title"] == "你好 Multipart", doc
+f0 = doc["files"][0]
+assert f0["filename"] == "sample.png", f0
+assert f0["detected_mime"] == "image/png", f0
+assert f0["byte_len"] == 6, f0
+assert f0["hex"] == "89504e4700ff", f0
+' "$WT_UPLOAD_OUT"
+
+  WT_UPLOAD_415="$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{}' "http://127.0.0.1:$WT_PORT/api/upload")"
+  [[ "$WT_UPLOAD_415" == "415" ]]
+
   WT_SSE_HDRS="$TMP_DIR/wt-sse.hdrs"
   WT_SSE_BODY="$(curl -fsS -N -D "$WT_SSE_HDRS" "http://127.0.0.1:$WT_PORT/api/events?topic=wasmtime")"
   grep -iq '^content-type: text/event-stream; charset=utf-8' "$WT_SSE_HDRS"
@@ -106,7 +130,7 @@ if command -v wasmtime >/dev/null 2>&1; then
   [[ "$WT_SSE_BODY" == *'"topic":"wasmtime"'* ]]
 
   cleanup_wasmtime
-  echo "Live Wasmtime HTTP & SSE streaming smoke test passed!"
+  echo "Live Wasmtime HTTP, ETag 304, Multipart binary upload & SSE streaming smoke test passed!"
 fi
 
 HOST_DYLIB="${CALCIT_WASI_HOST_DYLIB:-}"
@@ -143,13 +167,14 @@ if [[ -z "$SPIN_BIN" ]]; then
 fi
 
 if [[ -n "$SPIN_BIN" && -x "$SPIN_BIN" ]]; then
-  echo "==> 6. Execute live Spin HTTP & SSE streaming smoke test ($SPIN_BIN)"
+  echo "==> 6. Execute live Spin HTTP, ETag 304, Multipart binary upload & SSE streaming smoke test ($SPIN_BIN)"
+  python3 -c 'import sys; open(sys.argv[1],"wb").write(b"\x89PNG\x00\xff")' "$TMP_DIR/sample.png"
   cat <<EOF > "$TMP_DIR/spin.toml"
 spin_manifest_version = 2
 
 [application]
 name = "calcit-web-demo"
-version = "0.2.0"
+version = "0.3.0"
 
 [[trigger.http]]
 route = "/..."
@@ -184,6 +209,25 @@ EOF
 
   HEALTH_OUT="$(curl -fsS "http://127.0.0.1:$PORT/health")"
   [[ "$HEALTH_OUT" == *'"healthy"'* ]]
+  SPIN_304="$(curl -sS -o /dev/null -w "%{http_code}" -H 'If-None-Match: "health-v1"' "http://127.0.0.1:$PORT/health")"
+  [[ "$SPIN_304" == "304" ]]
+
+  SPIN_UPLOAD_OUT="$(curl -fsS -X POST \
+    -F "title=你好 Spin Multipart" \
+    -F "file=@$TMP_DIR/sample.png;type=image/png;filename=sample.png" \
+    "http://127.0.0.1:$PORT/api/upload")"
+  python3 -c '
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["ok"] is True, doc
+assert doc["part_count"] == 2, doc
+assert doc["title"] == "你好 Spin Multipart", doc
+f0 = doc["files"][0]
+assert f0["filename"] == "sample.png", f0
+assert f0["detected_mime"] == "image/png", f0
+assert f0["byte_len"] == 6, f0
+assert f0["hex"] == "89504e4700ff", f0
+' "$SPIN_UPLOAD_OUT"
 
   SPIN_SSE_HDRS="$TMP_DIR/spin-sse.hdrs"
   SPIN_SSE_BODY="$(curl -fsS -N -D "$SPIN_SSE_HDRS" "http://127.0.0.1:$PORT/api/events?topic=spin")"
@@ -220,7 +264,7 @@ for line in open(sys.argv[1]):
   [[ "$CRON_200" == *'"cron-tick"'* ]]
 
   cleanup_spin
-  echo "Live Spin HTTP & SSE streaming smoke test passed!"
+  echo "Live Spin HTTP, ETag 304, Multipart binary upload & SSE streaming smoke test passed!"
 else
   echo "==> 6. Skip live Spin smoke test (spin not installed)"
 fi
