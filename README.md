@@ -1,51 +1,53 @@
 # calcit.web
 
-面向 WASI HTTP 0.2（Spin、`wasmtime serve`、wasmCloud）与 Native Wasmtime 桥接的纯 Static-Core Calcit Web、路由、可组合中间件、身份认证（Argon2id / JWT HS256 & EdDSA / ChaCha20-Poly1305 加密会话 Cookie）与 Cron 常量时间密钥守卫框架。
+面向 WASI HTTP 0.2（Spin、`wasmtime serve`、wasmCloud）与 Native Wasmtime 自动桥接的纯 Static-Core Calcit Web、路由、可组合中间件、Server-Sent Events（SSE）流式响应、全 REST 受控出站客户端、身份认证（Argon2id / JWT HS256 & EdDSA / ChaCha20-Poly1305 加密会话 Cookie）与 Cron 常量时间密钥守卫框架。
 
 在 <a href="https://repo.calcit-lang.org/calcit-viewer/?repo=calcit-lang/calcit.web" target="_blank" rel="noopener noreferrer">Calcit Viewer</a> 中在线浏览 `calcit.cirru` 源码。
 
 ## 模块状态与契约边界
 
-- **状态**：`production`（`0.1.0`，100% `full` 静态类型覆盖，零 `Dynamic`、零 `@calcit/procs`、零本地 Rust/C 编译步骤）。
+- **状态**：`production`（`0.2.0`，100% `full` 静态类型覆盖，零 `Dynamic`、零 `@calcit/procs`、零本地 Rust/C 编译步骤）。
 - **职责**：
-  - `calcit.web.http`：闭合名义 HTTP 请求/响应头工具、UTF-8 `%XX` 查询参数与分页解析、RFC 6265 Cookie 解析与 `Set-Cookie` 构造、标准 `ApiError` JSON 错误信封、ETag 条件响应与有界请求体读取（`413` / `400`）。
-  - `calcit.web.auth`：基于 `calcit.std` `0.7.0` 预构建零导入密码学组件（`calcit:std-crypto/ops@0.1.0`）的名义 `AuthPrincipal`、Argon2id 密码哈希与校验、HS256 / EdDSA（Ed25519）JWT 签发与常量时间验签、绑定 Cookie 名称为 AAD 的 ChaCha20-Poly1305 会话令牌密封与解密，以及 Cron / 内部 Webhook 常量时间共享密钥校验。
+  - `calcit.web.http`：闭合名义 HTTP 请求/响应头工具、UTF-8 `%XX` 查询参数与分页解析、RFC 6265 Cookie 解析与 `Set-Cookie` 构造、标准 `ApiError` JSON 错误信封、ETag 条件响应，以及有界 JSON / `application/x-www-form-urlencoded` 表单请求体读取（`415` / `413` / `400`）。
+  - `calcit.web.sse`：遵循 WHATWG Server-Sent Events 规范的名义 `SseEvent`、CR/LF 头注入拒绝与多行 `data:` 帧编码（`format-sse-frame` / `format-sse-comment`）、兼容 WASI HTTP 0.2（不含受禁 hop-by-hop `Connection` 头）的 `sse-headers`，以及基于 `HttpStreamWriter` 的增量流式写出器（`sse-stream-response!` / `sse-write-event!` / `sse-write-comment!`，在 WASI `--world http` 实时分块刷写并在 Native `:tests` 原生累积验证）。
+  - `calcit.web.upstream`：围绕 `calcit:http/upstream@0.1.0` 的 7 方法闭合 REST 出站 HTTP 客户端（`UpstreamMethod` `:get` / `:post` / `:put` / `:delete` / `:patch` / `:head` / `:options`、具名白名单配置 `UpstreamConfig`、`request-upstream` / `get-upstream` / `post-upstream-json` / `put-upstream-json` / `patch-upstream-json` / `delete-upstream`、UTF-8/JSON 响应解码与 `UpstreamErr -> ApiError` 网关错误映射）。
+  - `calcit.web.auth`：基于 `calcit.std` `0.8.0` 预构建零导入密码学组件（`calcit:std-crypto/ops@0.1.0`）的名义 `AuthPrincipal`、Argon2id 密码哈希与校验、HS256 / EdDSA（Ed25519）JWT 签发与常量时间验签、绑定 Cookie 名称为 AAD 的 ChaCha20-Poly1305 会话令牌密封与解密，以及 Cron / 内部 Webhook 常量时间共享密钥校验。
   - `calcit.web.router`：名义 `WebContext`、支持精确分段/`:param`/尾部 `*wildcard` 及自动 `405 Allow` / `404` 的 `Route` 路由器、可组合中间件管线（CORS、安全响应头、Bearer JWT、加密 Cookie 会话、双模认证、角色守卫、Cron 密钥守卫）与顶层 `serve-http` WASI HTTP 适配器（`X-Request-Id` 传播与安全生成、`monotonic-time-ms` 耗时统计、结构化 JSON 访问日志）。
 - **非职责**：
   - 不捆绑特定 SQL / KV 数据库 schema 或业务 ORM（数据库导入由宿主应用按 `calcit:db/sql@0.1.0`、`calcit:db/kv@0.1.0` 或 Spin SDK WIT 接口显式声明）。
   - 不包含前端视图模板引擎或浏览器 DOM/JS FFI（前端投影继续由 Respo / Calcium Workflow 承担）。
 - **上游契约与 Source of Truth**：
-  - 编译器与核心名义类型（`HttpRequest`、`HttpResponse`、`HttpHeader`、`HttpBody`、`HttpMethod`、`JsonValue`、`Buffer`）：[`calcit-lang/calcit`](https://github.com/calcit-lang/calcit) `>=0.80.5`。
-  - 便携编码与密码学 WIT 组件（`calcit.std.encoding`、`calcit.std.crypto.wit`）：[`calcit-lang/calcit.std`](https://github.com/calcit-lang/calcit.std) `0.7.0`。
+  - 编译器与核心名义类型（`HttpRequest`、`HttpResponse`、`HttpHeader`、`HttpBody`、`HttpMethod`、`HttpStreamWriter`、`JsonValue`、`Buffer`）：[`calcit-lang/calcit`](https://github.com/calcit-lang/calcit) `>=0.80.6`。
+  - 便携编码与密码学 WIT 组件（`calcit.std.encoding`、`calcit.std.crypto.wit`）：[`calcit-lang/calcit.std`](https://github.com/calcit-lang/calcit.std) `0.8.0`。
   - 生态总索引参见 [calcit#549](https://github.com/calcit-lang/calcit/issues/549)。
 
 ## 兼容矩阵
 
-| 运行目标 | 编译 / 运行入口 | 密码学组件接线方式 | 状态 |
+| 运行目标 | 编译 / 运行入口 | 组件接线方式 | 状态 |
 | --- | --- | --- | --- |
-| WASI 0.2 HTTP（Spin `4.4+` / `wasmtime serve`） | `calcit calcit.cirru wasi --entry <http-entry> --world http -o app.wasm` | `calcit wasi` 自动发现并静态组合 `calcit-std-crypto.wasm` | 已验证 |
-| WASI 0.3 Command（`wasmtime run -S p3`） | `calcit calcit.cirru wasi -o test.wasm` | `calcit wasi` 自动发现并静态组合 `calcit-std-crypto.wasm` | 已验证 |
-| Native CLI / 单元测试 | `CALCIT_WASI_HOST_DYLIB=/path/to/libcalcit_wasmtime.dylib calcit calcit.cirru` | `calcit_wasmtime` 自动桥接 `:wasi-components` | 已验证 |
+| WASI 0.2 HTTP（Spin `4.4+` / `wasmtime serve`） | `calcit calcit.cirru wasi --entry <http-entry> --world http -o app.wasm` | 自动静态组合 `calcit-std-crypto.wasm` 与可达的 `http-outgoing.wasm`，并支持实时 SSE 流式刷写 | 已验证 |
+| WASI 0.3 Command（`wasmtime run -S p3`） | `calcit calcit.cirru wasi -o test.wasm` | 自动发现并静态组合 `calcit-std-crypto.wasm` | 已验证 |
+| Native CLI / 单元测试 | `calcit calcit.cirru test --require-match` | 零配置自动发现 `~/.config/calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.*` 并内存回放 `HttpStreamWriter` | 已验证 |
 
 ## 安装
 
 在项目的 `deps.cirru` 中添加依赖并执行 `caps --strict`：
 
 ```cirru.no-check
-{} (:calcit-version |>=0.80.5)
+{} (:calcit-version |>=0.80.6)
   :version |0.1.0
   :dependencies $ {}
-    |calcit-lang/calcit.std |0.7.0
-    |calcit-lang/calcit.web |0.1.0
+    |calcit-lang/calcit.std |0.8.0
+    |calcit-lang/calcit.web |0.2.0
 ```
 
 ## 核心用法示例
 
-### 1. 查询解析、分页、Cookie 与标准 JSON 响应（`calcit.web.http`）
+### 1. 查询解析、分页、Cookie、表单与标准 JSON 响应（`calcit.web.http`）
 
 ```cirru
 ns doc.http-example $ :require
-  calcit.web.http :refer $ PageParams default-session-cookie-spec etag-matches? header make-header ok-json parse-cookies parse-page-params parse-query query-first read-json-body set-cookie-header split-raw-path
+  calcit.web.http :refer $ PageParams default-session-cookie-spec etag-matches? header make-header ok-json parse-cookies parse-page-params parse-query query-first read-form-body read-json-body set-cookie-header split-raw-path
 
 let
     raw $ split-raw-path "|/api/tasks?q=%E4%BD%A0%E5%A5%BD+WASI&page=2&limit=200"
@@ -61,6 +63,7 @@ let
 
 let
     req $ HttpRequest :method (HttpMethod :post) :path |/api/items :headers ([] (make-header |Cookie "|cw_session=abc; theme=dark") (make-header |If-None-Match "|W/\"v1\"")) :body (HttpBody :text "|{\"title\":\"ship\"}")
+    form-req $ HttpRequest :method (HttpMethod :post) :path |/api/form :headers ([] (make-header |Content-Type "|application/x-www-form-urlencoded; charset=utf-8")) :body (HttpBody :text "|name=%E4%BD%A0%E5%A5%BD+Calcit&tag=wasi")
     cookies $ parse-cookies req
     cookie-hdr $ set-cookie-header |cw_session |sealed-token (default-session-cookie-spec)
     resp $ ok-json (JsonValue :object ({} (|ok (JsonValue :bool true))))
@@ -69,9 +72,62 @@ let
   assert= |Set-Cookie (:name cookie-hdr)
   assert= 200 (:status resp)
   assert= true (.ok? (read-json-body req 1024))
+  assert= true (.ok? (read-form-body form-req 1024))
 ```
 
-### 2. Argon2id、JWT（HS256 / EdDSA）、ChaCha20-Poly1305 会话与 Cron 校验（`calcit.web.auth`）
+### 2. Server-Sent Events（SSE）流式响应（`calcit.web.sse`）
+
+`calcit.web.sse` 对 `:event` 与 `:id` 执行严格的 CR/LF 注入拦截，自动将多行 `:data` 拆分为符合 WHATWG 规范的 `data: ` 行，并通过 `sse-stream-response!` 在 WASI `--world http` 实时分块刷写、在 Native `:tests` 内存累积验证：
+
+```cirru
+ns doc.sse-example $ :require
+  calcit.web.sse :refer $ format-sse-comment format-sse-frame sse-event sse-named sse-stream-response! sse-write-comment! sse-write-event!
+
+assert= "|: keepalive\n\n" (format-sse-comment |keepalive)
+assert= (Result :ok "|event: patch\ndata: {\"a\":1}\ndata: {\"b\":2}\n\n") (format-sse-frame (sse-named |patch "|{\"a\":1}\n{\"b\":2}"))
+
+let
+    res $ sse-stream-response! ([]) $ fn (writer)
+      match (sse-write-comment! writer |keepalive)
+        (:err err) (Result :err err)
+        (:ok _)
+          sse-write-event! writer $ sse-event (Some |ready) (Some |evt-1) (Some (assert-type 3000 UInt32)) "|{\"ok\":true}"
+  assert= true (.ok? res)
+```
+
+### 3. 全 REST 受控出站客户端（`calcit.web.upstream`）
+
+`calcit.web.upstream` 封装 `calcit:http/upstream@0.1.0` 的 7 种 REST 方法与具名上游白名单（宿主通过环境变量 `CALCIT_HTTP_UPSTREAMS=billing=https://api.example.com` 授权）：
+
+```cirru
+ns doc.upstream-example $ :require
+  calcit.web.upstream :refer $ UpstreamErr UpstreamMethod UpstreamResp default-upstream-config format-upstream-error make-upstream-header upstream-err->api-error upstream-resp-json with-upstream-bearer
+
+let
+    cfg $ with-upstream-bearer (default-upstream-config |billing) |svc-jwt-token
+    resp $ UpstreamResp :body (.to-utf8-bytes "|{\"paid\":true}") :headers ([] (make-upstream-header |Content-Type |application/json)) :status (assert-type 200 UInt16)
+  assert= |billing (:upstream cfg)
+  assert= 7 (.len ([] (UpstreamMethod :get) (UpstreamMethod :post) (UpstreamMethod :put) (UpstreamMethod :delete) (UpstreamMethod :patch) (UpstreamMethod :head) (UpstreamMethod :options)))
+  assert= true (.ok? (upstream-resp-json resp))
+  assert= 504 (:status (upstream-err->api-error (UpstreamErr :deadline)))
+  assert= true (.includes? (format-upstream-error (UpstreamErr :capability-denied)) |CALCIT_HTTP_UPSTREAMS)
+```
+
+在 `--world http` 处理器中直接调用 `get-upstream`、`post-upstream-json`、`put-upstream-json`、`patch-upstream-json` 或 `delete-upstream` 发起有界请求：
+
+```cirru.no-check
+ns app.upstream-demo $ :require
+  calcit.web.upstream :refer $ default-upstream-config post-upstream-json upstream-resp-json with-upstream-bearer
+
+let
+    billing $ with-upstream-bearer (default-upstream-config |billing) |token-xyz
+    payload $ JsonValue :object $ {} (|amount (JsonValue :number 4200))
+  match (post-upstream-json billing |/v1/charges ([]) payload)
+    (:ok resp) (upstream-resp-json resp)
+    (:err err) (Result :err (format-upstream-error err))
+```
+
+### 4. Argon2id、JWT（HS256 / EdDSA）、ChaCha20-Poly1305 会话与 Cron 校验（`calcit.web.auth`）
 
 `calcit.web.auth` 使用名义结构体 `AuthPrincipal` 统一表达认证主体，并在 ChaCha20-Poly1305 会话加密中自动把 Cookie 名称 UTF-8 字节绑定为 AEAD AAD，防止跨 Cookie 替换重放：
 
@@ -96,7 +152,7 @@ let
 verify-shared-secret |expected-cron-secret |provided-header-value
 ```
 
-### 3. 路由匹配、可组合中间件与 WASI HTTP 服务入口（`calcit.web.router`）
+### 5. 路由匹配、可组合中间件与 WASI HTTP 服务入口（`calcit.web.router`）
 
 ```cirru
 ns doc.router-example $ :require
@@ -118,18 +174,7 @@ let
   assert= 405 (:status resp-405)
 ```
 
-在 WASI HTTP 微服务入口中，直接将中间件栈与路由表交给 `serve-http`，导出 `Fn HttpRequest (-> (Result HttpResponse String)) (:features :io)`：
-
-```cirru.no-check
-defn handle-request (req)
-  fn-type $ Fn HttpRequest (-> (Result HttpResponse String)) (:features :io)
-  serve-http
-    [] (cors-middleware (default-cors-config ([] "|https://app.example.com"))) security-headers-middleware
-    my-routes
-    , req
-```
-
-编译并在 Spin 或 `wasmtime serve` 下直接启动：
+编译并在 Spin 或 `wasmtime serve` 下直接启动（内置 `/health`、`/api/events` 实时 SSE、`/auth/login`、`/api/me` 与 `/_internal/cron/tick`）：
 
 ```bash
 calcit calcit.cirru wasi --entry http-demo --world http -o app.wasm
@@ -138,7 +183,7 @@ spin up --from app.wasm --listen 127.0.0.1:3000
 
 ## 验证与门禁
 
-运行完整静态检查、100% 类型覆盖审计、WASI 0.3 `command` 回归、WASI 0.2 `http` 组件组合校验、Native `calcit_wasmtime` 回归与 Spin 端到端冒烟测试：
+运行完整静态检查、100% 类型覆盖审计、WASI 0.3 `command` 回归、WASI 0.2 `http` 组件组合校验、Wasmtime 与 Spin 实时 SSE 端到端冒烟测试以及 Native `calcit_wasmtime` 回归：
 
 ```bash
 caps --strict
@@ -156,7 +201,8 @@ calcit calcit.cirru docs check-md README.md --dep ./ --failures-only
 
 ## 限制
 
-- Native 模式执行 `calcit.web.auth` 的密码学函数依赖 `calcit_wasmtime` 宿主桥接动态库（通过环境变量 `CALCIT_WASI_HOST_DYLIB` 指定），而在 `calcit wasi` 编译产物中已静态组合无需任何外部动态库。
-- `read-body-text` 与 `read-json-body` 面向已缓冲在 `HttpRequest` 中的有界请求体（WASI HTTP 预缓冲上限为 4 MiB），超大流式上传应使用 `ReadableByteStream` 入口单独处理。
+- Native 模式执行 `calcit.web.auth` 的密码学函数依赖已安装的 `calcit_wasmtime` 宿主桥接动态库（`calcit >=0.80.6` 零配置自动发现 `~/.config/calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.*`），而在 `calcit wasi` 编译产物中已静态组合无需任何外部动态库。
+- `sse-stream-response!`、`sse-write-event!` 与 `sse-write-comment!` 在 WASI 目标下仅适用于 `calcit wasi --world http`，在开始流式回调前即提交响应头，后续外层中间件对返回 `HttpResponse` 追加的响应头不会回写到已提交的 WASI 响应流。
+- `read-body-text`、`read-json-body` 与 `read-form-body` 面向已缓冲在 `HttpRequest` 中的有界请求体（WASI HTTP 预缓冲上限为 4 MiB），超大流式上传应使用 `ReadableByteStream` 入口单独处理。
 - 尾部通配路由 `*wildcard` 仅允许出现在路由模式的最后一个分段，且至少匹配一个非空路径分段。
 - `bearer-or-cookie-auth-middleware` 内置对接 HS256 JWT 与 ChaCha20-Poly1305 Cookie；若服务统一采用非对称 EdDSA JWT，可在自定义认证中间件中组合 `extract-bearer-token` 与 `verify-jwt-eddsa`。

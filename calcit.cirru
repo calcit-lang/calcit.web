@@ -482,6 +482,29 @@
           :code $ quote $ defn demo-cookie-name () |cw_session
           :schema $ quote $ Fn (-> String)
           :tags $ #{} :internal
+        'demo-core-routes $ %{} 'CodeEntry
+          :doc "|Assemble the buffered HTTP Route table shared by WASI 0.3 command tests and WASI 0.2 HTTP service."
+          :code $ quote $ defn demo-core-routes ()
+            let
+                auth-mw $ bearer-or-cookie-auth-middleware (demo-jwt-secret) (demo-cookie-key) (demo-cookie-name)
+                admin-mws $ [] auth-mw $ require-role-middleware |admin
+                cron-mw $ cron-secret-middleware |x-cron-secret $ demo-cron-secret
+                public-routes $ []
+                  Route :method (HttpMethod :get) :pattern |/health :handler handle-health
+                  Route :method (HttpMethod :post) :pattern |/auth/login :handler handle-login
+                  Route :method (HttpMethod :get) :pattern |/api/tasks :handler handle-list-tasks
+                  Route :method (HttpMethod :get) :pattern |/api/tasks/:id :handler handle-get-task
+                  Route :method (HttpMethod :get) :pattern |/static/*filepath :handler handle-static
+                user-routes $ wrap-routes ([] auth-mw)
+                  [] $ Route :method (HttpMethod :get) :pattern |/api/me :handler handle-me
+                admin-routes $ wrap-routes admin-mws $ []
+                  Route :method (HttpMethod :get) :pattern |/api/admin/stats :handler handle-admin-stats
+                cron-routes $ [] $ wrap-route cron-mw
+                  Route :method (HttpMethod :post) :pattern |/_internal/cron/tick :handler handle-cron-tick
+              .concat public-routes user-routes admin-routes cron-routes
+          :schema $ quote $ Fn
+            -> $ List Route
+            :features :io
         'demo-cron-secret $ %{} 'CodeEntry
           :doc "|Shared cron secret for /_internal/cron/tick in demo service."
           :code $ quote $ defn demo-cron-secret () |spin-demo-cron-secret-2026
@@ -507,25 +530,11 @@
           :code $ quote $ defn demo-password-phc () |$argon2id$v=19$m=19456,t=2,p=1$ZGVtby1zYWx0LTE2Ynl0ZQ$Qk8moMnj1V5xYWYjBiP8WGbU5xzmDQD9GEdCHjSSbw8
           :schema $ quote $ Fn (-> String)
           :tags $ #{} :internal
-        'demo-routes $ %{} 'CodeEntry (:doc "|Assemble the demo HTTP Route table.")
+        'demo-routes $ %{} 'CodeEntry
+          :doc "|Assemble the full WASI HTTP 0.2 demo Route table including live SSE /api/events."
           :code $ quote $ defn demo-routes ()
-            let
-                auth-mw $ bearer-or-cookie-auth-middleware (demo-jwt-secret) (demo-cookie-key) (demo-cookie-name)
-                admin-mws $ [] auth-mw $ require-role-middleware |admin
-                cron-mw $ cron-secret-middleware |x-cron-secret $ demo-cron-secret
-                public-routes $ []
-                  Route :method (HttpMethod :get) :pattern |/health :handler handle-health
-                  Route :method (HttpMethod :post) :pattern |/auth/login :handler handle-login
-                  Route :method (HttpMethod :get) :pattern |/api/tasks :handler handle-list-tasks
-                  Route :method (HttpMethod :get) :pattern |/api/tasks/:id :handler handle-get-task
-                  Route :method (HttpMethod :get) :pattern |/static/*filepath :handler handle-static
-                user-routes $ wrap-routes ([] auth-mw)
-                  [] $ Route :method (HttpMethod :get) :pattern |/api/me :handler handle-me
-                admin-routes $ wrap-routes admin-mws $ []
-                  Route :method (HttpMethod :get) :pattern |/api/admin/stats :handler handle-admin-stats
-                cron-routes $ [] $ wrap-route cron-mw
-                  Route :method (HttpMethod :post) :pattern |/_internal/cron/tick :handler handle-cron-tick
-              .concat public-routes user-routes admin-routes cron-routes
+            .concat (demo-core-routes)
+              [] $ Route :method (HttpMethod :get) :pattern |/api/events :handler handle-events
           :schema $ quote $ Fn
             -> $ List Route
             :features :io
@@ -548,6 +557,33 @@
               |ok $ JsonValue :bool true
               |job $ JsonValue :string |cron-tick
               |request_id $ JsonValue :string $ :request-id ctx
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-events $ %{} 'CodeEntry
+          :doc "|GET /api/events handler streaming two Server-Sent Events frames over HttpStreamWriter."
+          :code $ quote $ defn handle-events (ctx)
+            let
+                topic $ .unwrap-or
+                  query-first (:query ctx) |topic
+                  , |system
+                ev1 $ sse-event (Some |connected) (Some |evt-1)
+                  Some $ assert-type 3000 UInt32
+                  .to-json $ JsonValue :object $ {}
+                    |status $ JsonValue :string |ready
+                    |topic $ JsonValue :string topic
+                ev2 $ sse-event (Some |message) (Some |evt-2) None $ .to-json
+                  JsonValue :object $ {}
+                    |seq $ JsonValue :number 2
+                    |topic $ JsonValue :string topic
+                extra-hdrs $ [] $ make-header |X-Request-Id (:request-id ctx)
+              match
+                sse-stream-response! extra-hdrs $ fn (writer)
+                  match (sse-write-event! writer ev1)
+                    (:err err) (Result :err err)
+                    (:ok _) (sse-write-event! writer ev2)
+                (:ok resp) resp
+                (:err msg)
+                  error-response $ with-error-request-id (internal-error msg) (:request-id ctx)
           :schema $ quote $ Fn WebContext (-> HttpResponse)
           :tags $ #{} :internal
         'handle-get-task $ %{} 'CodeEntry
@@ -683,6 +719,23 @@
           :schema $ quote $ Fn HttpRequest
             -> $ Result HttpResponse String
             :features :io
+          :tests $ [] $ %{} 'TestEntry (:name |sse-events-endpoint)
+            :code $ quote $ let
+                req $ HttpRequest :method (HttpMethod :get) :path |/api/events?topic=deploy :headers
+                  [] $ calcit.web.http/make-header |X-Request-Id |sse-trace-1
+                  , :body $ HttpBody :empty
+              match (calcit.web.demo/handle-request req)
+                (:err err) (raise err)
+                (:ok resp)
+                  let
+                      body-text $ match (:body resp)
+                        (:text s) s
+                        _ |
+                    assert= 200 $ :status resp
+                    assert= true $ .includes? body-text "|event: connected\nid: evt-1\nretry: 3000\n"
+                    assert= true $ .includes? body-text "|event: message\nid: evt-2\n"
+                    assert= true $ .includes? body-text "|\"topic\":\"deploy\""
+            :tags $ #{} :pure
         'handle-static $ %{} 'CodeEntry
           :doc "|GET /static/*filepath handler demonstrating trailing wildcard extraction."
           :code $ quote $ defn handle-static (ctx)
@@ -710,9 +763,10 @@
           :schema $ quote $ Fn (-> Unit)
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.demo $ :require
-          calcit.web.http :refer $ bad-request default-session-cookie-spec error-response etag-matches? not-modified-response ok-json parse-page-params query-first read-json-body set-cookie-header unauthorized with-error-request-id with-header
+          calcit.web.http :refer $ bad-request default-session-cookie-spec error-response etag-matches? internal-error make-header not-modified-response ok-json parse-page-params query-first read-json-body set-cookie-header unauthorized with-error-request-id with-header
           calcit.web.auth :refer $ AuthPrincipal seal-session sign-jwt-hs256 verify-password
           calcit.web.router :refer $ CorsConfig Route WebContext bearer-or-cookie-auth-middleware cors-middleware cron-secret-middleware require-role-middleware route-param security-headers-middleware serve-http wrap-route wrap-routes
+          calcit.web.sse :refer $ sse-event sse-stream-response! sse-write-event!
     'calcit.web.http $ %{} 'FileEntry
       :defs $ {}
         'ApiError $ %{} 'CodeEntry (:doc "|Structured HTTP API error envelope payload.")
@@ -872,6 +926,20 @@
           :code $ quote $ defn forbidden (message)
             ApiError :status (assert-type 403 UInt16) :code |forbidden :message message :request-id None
           :schema $ quote $ Fn String (-> ApiError)
+        'form-urlencoded-content-type? $ %{} 'CodeEntry
+          :doc "|Check whether request Content-Type essence is application/x-www-form-urlencoded (ASCII case-insensitive, allowing parameters such as ; charset=utf-8)."
+          :code $ quote $ defn form-urlencoded-content-type? (req)
+            match (header req |content-type)
+              (:none) false
+              (:some raw-ct)
+                let
+                    essence $ ascii-lower $ .trim
+                      .unwrap-or
+                        .first $ .split raw-ct |;
+                        , |
+                  = essence |application/x-www-form-urlencoded
+          :schema $ quote $ Fn HttpRequest (-> Bool)
+          :tags $ #{} :internal
         'format-etag-header $ %{} 'CodeEntry
           :doc "|Ensure ETag header value is quoted per RFC 9110."
           :code $ quote $ defn format-etag-header (etag)
@@ -884,6 +952,10 @@
                 , clean $ str "|\"" clean "|\""
           :schema $ quote $ Fn String (-> String)
           :tags $ #{} :internal
+        'gateway-timeout $ %{} 'CodeEntry (:doc "|Construct a 504 gateway_timeout ApiError.")
+          :code $ quote $ defn gateway-timeout (message)
+            ApiError :status (assert-type 504 UInt16) :code |gateway_timeout :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
         'header $ %{} 'CodeEntry
           :doc "|Return the first header value matching name (ASCII case-insensitive) on HttpRequest."
           :code $ quote $ defn header (req name)
@@ -1233,6 +1305,75 @@
                         Result :err $ bad-request $ str "|invalid UTF-8 request body: " msg
           :schema $ quote $ Fn HttpRequest Number
             -> $ Result String ApiError
+        'read-form-body $ %{} 'CodeEntry
+          :doc "|Read and parse application/x-www-form-urlencoded HttpRequest body after validating Content-Type (415) and enforcing max-bytes (413 on overflow, 400 on malformed UTF-8 or percent-encoding)."
+          :code $ quote $ defn read-form-body (req max-bytes)
+            if
+              not $ form-urlencoded-content-type? req
+              Result :err $ unsupported-media-type "|Content-Type must be application/x-www-form-urlencoded"
+              match (read-body-text req max-bytes)
+                (:err api-err) (Result :err api-err)
+                (:ok text)
+                  match (parse-query text)
+                    (:ok fields) (Result :ok fields)
+                    (:err msg)
+                      Result :err $ bad-request $ str "|invalid form-urlencoded body: " msg
+          :schema $ quote $ Fn HttpRequest Number
+            -> $ Result
+              Map String $ List String
+              , ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |urlencoded-utf8-content-type-and-limits)
+            :code $ quote $ let
+                valid-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers
+                  [] $ calcit.web.http/make-header |Content-Type "|Application/X-WWW-Form-Urlencoded; charset=utf-8"
+                  , :body $ HttpBody :text |name=%E4%BD%A0%E5%A5%BD+WASI&tag=a&tag=b
+                empty-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers
+                  [] $ calcit.web.http/make-header |content-type |application/x-www-form-urlencoded
+                  , :body $ HttpBody :empty
+                missing-ct-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers ([]) :body $ HttpBody :text |a=1
+                wrong-ct-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers
+                  [] $ calcit.web.http/make-header |Content-Type |application/json
+                  , :body $ HttpBody :text "|{\"a\":1}"
+                bad-suffix-ct-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers
+                  [] $ calcit.web.http/make-header |Content-Type |application/x-www-form-urlencoded-extra
+                  , :body $ HttpBody :text |a=1
+                bad-pct-req $ HttpRequest :method (HttpMethod :post) :path |/form :headers
+                  [] $ calcit.web.http/make-header |Content-Type |application/x-www-form-urlencoded
+                  , :body $ HttpBody :text |a=%ZZ
+              match (calcit.web.http/read-form-body valid-req 128)
+                (:err _) (raise "|expected valid UTF-8 form body to parse")
+                (:ok fields)
+                  do
+                    assert= (Some "|你好 WASI") (calcit.web.http/query-first fields |name)
+                    assert=
+                      Some $ [] |a |b
+                      .get fields |tag
+              assert=
+                Result :ok $ {}
+                calcit.web.http/read-form-body empty-req 128
+              match (calcit.web.http/read-form-body valid-req 12)
+                (:ok _) (raise "|expected payload > max-bytes to return 413")
+                (:err err)
+                  assert= 413 $ :status err
+              match (calcit.web.http/read-form-body missing-ct-req 128)
+                (:ok _) (raise "|expected missing Content-Type to return 415")
+                (:err err)
+                  assert= 415 $ :status err
+              match (calcit.web.http/read-form-body wrong-ct-req 128)
+                (:ok _) (raise "|expected wrong Content-Type to return 415")
+                (:err err)
+                  assert= 415 $ :status err
+              match (calcit.web.http/read-form-body bad-suffix-ct-req 128)
+                (:ok _)
+                  raise "|expected invalid Content-Type suffix to return 415"
+                (:err err)
+                  assert= 415 $ :status err
+              match (calcit.web.http/read-form-body bad-pct-req 128)
+                (:ok _)
+                  raise "|expected malformed percent-encoding to return 400"
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
         'read-json-body $ %{} 'CodeEntry
           :doc "|Read and parse JSON HttpRequest body after enforcing max-bytes (413 on overflow, 400 on empty/malformed JSON)."
           :code $ quote $ defn read-json-body (req max-bytes)
@@ -1336,6 +1477,11 @@
         'unprocessable $ %{} 'CodeEntry (:doc "|Construct a 422 unprocessable_entity ApiError.")
           :code $ quote $ defn unprocessable (message)
             ApiError :status (assert-type 422 UInt16) :code |unprocessable_entity :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'unsupported-media-type $ %{} 'CodeEntry
+          :doc "|Construct a 415 unsupported_media_type ApiError."
+          :code $ quote $ defn unsupported-media-type (message)
+            ApiError :status (assert-type 415 UInt16) :code |unsupported_media_type :message message :request-id None
           :schema $ quote $ Fn String (-> ApiError)
         'with-error-request-id $ %{} 'CodeEntry (:doc "|Attach a request-id onto an ApiError.")
           :code $ quote $ defn with-error-request-id (err request-id)
@@ -1951,11 +2097,201 @@
           calcit.std.encoding :refer $ url-decode
           calcit.web.http :refer $ ascii-lower bad-request error-response forbidden header no-content-response not-found method-not-allowed parse-cookies parse-query split-raw-path unauthorized with-error-request-id with-header
           calcit.web.auth :refer $ AuthPrincipal buffer->hex open-session verify-jwt-hs256 verify-shared-secret
+    'calcit.web.sse $ %{} 'FileEntry
+      :defs $ {}
+        'SseEvent $ %{} 'CodeEntry
+          :doc "|Nominal Server-Sent Events (WHATWG SSE) frame with optional event name, event id, retry interval in milliseconds, and UTF-8 data payload."
+          :code $ quote $ defstruct SseEvent
+            :event $ Option String
+            :id $ Option String
+            :retry-ms $ Option UInt32
+            :data String
+          :schema $ quote StructDef
+        'contains-crlf? $ %{} 'CodeEntry
+          :doc "|Check whether a string contains CR or LF characters."
+          :code $ quote $ defn contains-crlf? (s)
+            or (.includes? s "|") (.includes? s "|\n")
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'format-data-lines-loop $ %{} 'CodeEntry
+          :doc "|Tail-recursively prefix every LF-normalized line of SSE data with 'data: ' and trailing LF."
+          :code $ quote $ defn format-data-lines-loop (remaining acc)
+            match (.split-once remaining "|\n")
+              (:none) (str acc "|data: " remaining "|\n")
+              (:some pair)
+                let
+                    head $ .unwrap-or (.get pair 0) |
+                    tail $ .unwrap-or (.get pair 1) |
+                  recur tail $ str acc "|data: " head "|\n"
+          :schema $ quote $ Fn String String (-> String)
+          :tags $ #{} :internal
+        'format-sse-comment $ %{} 'CodeEntry
+          :doc "|Format a WHATWG SSE comment/keepalive frame (': <text>\\n\\n') with CR/LF stripped to prevent frame injection."
+          :code $ quote $ defn format-sse-comment (comment)
+            let
+                cleaned $ .replace (.replace comment "|" |) "|\n" |
+              str "|: " cleaned "|\n\n"
+          :schema $ quote $ Fn String (-> String)
+          :tests $ [] $ %{} 'TestEntry (:name |comment-keepalive-sanitization)
+            :code $ quote $ do
+              assert= "|: keepalive\n\n" $ calcit.web.sse/format-sse-comment |keepalive
+              assert= "|: \n\n" $ calcit.web.sse/format-sse-comment |
+              assert= "|: pingdata: injected\n\n" $ calcit.web.sse/format-sse-comment "|ping\ndata: injected"
+            :tags $ #{} :pure
+        'format-sse-frame $ %{} 'CodeEntry
+          :doc "|Format an SseEvent into a WHATWG Server-Sent Events wire frame ending in '\\n\\n', rejecting CR/LF injection in :event or :id and splitting multi-line :data across 'data: ' lines."
+          :code $ quote $ defn format-sse-frame (event)
+            let
+                event-res $ match (:event event)
+                  (:none) (Result :ok |)
+                  (:some ev)
+                    if (contains-crlf? ev) (Result :err "|SSE :event must not contain CR or LF")
+                      Result :ok $ str "|event: " ev "|\n"
+              match event-res
+                (:err err) (Result :err err)
+                (:ok prefix1)
+                  let
+                      id-res $ match (:id event)
+                        (:none) (Result :ok prefix1)
+                        (:some id-val)
+                          if (contains-crlf? id-val) (Result :err "|SSE :id must not contain CR or LF")
+                            Result :ok $ str prefix1 "|id: " id-val "|\n"
+                    match id-res
+                      (:err err) (Result :err err)
+                      (:ok prefix2)
+                        let
+                            prefix3 $ match (:retry-ms event)
+                              (:none) prefix2
+                              (:some ms)
+                                str prefix2 "|retry: " (.to-string ms) "|\n"
+                            normalized $ .replace
+                              .replace (:data event) "|\n" "|\n"
+                              , "|" "|\n"
+                            body $ format-data-lines-loop normalized prefix3
+                          Result :ok $ str body "|\n"
+          :schema $ quote $ Fn SseEvent
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |whatwg-framing-multiline-and-crlf-guard)
+            :code $ quote $ do
+              assert= (Result :ok "|data: hello world\n\n")
+                calcit.web.sse/format-sse-frame $ calcit.web.sse/sse-data "|hello world"
+              assert= (Result :ok "|data: \n\n")
+                calcit.web.sse/format-sse-frame $ calcit.web.sse/sse-data |
+              assert=
+                Result :ok "|event: patch\ndata: {\"op\":\"add\"}\ndata: {\"op\":\"commit\"}\n\n"
+                calcit.web.sse/format-sse-frame $ calcit.web.sse/sse-named |patch "|{\"op\":\"add\"}\n{\"op\":\"commit\"}"
+              assert=
+                Result :ok "|event: sync\nid: evt-42\nretry: 2500\ndata: a\ndata: b\ndata: c\n\n"
+                calcit.web.sse/format-sse-frame $ calcit.web.sse/sse-event (Some |sync) (Some |evt-42)
+                  Some $ assert-type 2500 UInt32
+                  , "|a\nbc"
+              assert= true $ .err? $ calcit.web.sse/format-sse-frame (calcit.web.sse/sse-named "|bad\nevent" |x)
+              assert= true $ .err? $ calcit.web.sse/format-sse-frame (calcit.web.sse/sse-named "|badevent" |x)
+              assert= true $ .err? $ calcit.web.sse/format-sse-frame
+                calcit.web.sse/sse-event None (Some "|id-1\ndata: injected") None |x
+            :tags $ #{} :pure
+        'sse-data $ %{} 'CodeEntry
+          :doc "|Construct an unnamed SseEvent carrying only UTF-8 data."
+          :code $ quote $ defn sse-data (data)
+            SseEvent :event None :id None :retry-ms None :data data
+          :schema $ quote $ Fn String (-> SseEvent)
+        'sse-event $ %{} 'CodeEntry
+          :doc "|Construct a full SseEvent with optional event type, optional id, optional retry-ms, and UTF-8 data."
+          :code $ quote $ defn sse-event (event-opt id-opt retry-ms-opt data)
+            SseEvent :event event-opt :id id-opt :retry-ms retry-ms-opt :data data
+          :schema $ quote $ Fn (Option String) (Option String) (Option UInt32) String (-> SseEvent)
+        'sse-headers $ %{} 'CodeEntry
+          :doc "|Build standard WASI HTTP 0.2 compliant SSE response headers (Content-Type, Cache-Control, X-Accel-Buffering, without forbidden hop-by-hop Connection headers) plus caller extra headers."
+          :code $ quote $ defn sse-headers (extra-headers)
+            .concat
+              [] (make-header |Content-Type "|text/event-stream; charset=utf-8") (make-header |Cache-Control "|no-cache, no-transform") (make-header |X-Accel-Buffering |no)
+              , extra-headers
+          :schema $ quote $ Fn (List HttpHeader)
+            -> $ List HttpHeader
+          :tests $ [] $ %{} 'TestEntry (:name |wasi-safe-sse-headers)
+            :code $ quote $ let
+                hdrs $ calcit.web.sse/sse-headers $ [] (calcit.web.http/make-header |X-Stream-Topic |orders)
+              assert= 4 $ .len hdrs
+              assert=
+                Some $ HttpHeader :name |Content-Type :value "|text/event-stream; charset=utf-8"
+                .get hdrs 0
+              assert=
+                Some $ HttpHeader :name |Cache-Control :value "|no-cache, no-transform"
+                .get hdrs 1
+              assert=
+                Some $ HttpHeader :name |X-Accel-Buffering :value |no
+                .get hdrs 2
+              assert=
+                Some $ HttpHeader :name |X-Stream-Topic :value |orders
+                .get hdrs 3
+            :tags $ #{} :pure
+        'sse-named $ %{} 'CodeEntry
+          :doc "|Construct a named SseEvent with an explicit event type and UTF-8 data."
+          :code $ quote $ defn sse-named (event-name data)
+            SseEvent :event (Some event-name) :id None :retry-ms None :data data
+          :schema $ quote $ Fn String String (-> SseEvent)
+        'sse-stream-response! $ %{} 'CodeEntry
+          :doc "|Start a 200 OK text/event-stream streaming HTTP response with standard WASI-safe SSE headers, invoking callback with an active HttpStreamWriter."
+          :code $ quote $ defn sse-stream-response! (extra-headers callback)
+            http-stream-response! 200 (sse-headers extra-headers) callback
+          :schema $ quote $ Fn (List HttpHeader)
+            Fn HttpStreamWriter
+              -> $ Result Unit String
+              :features :pass
+            -> $ Result HttpResponse String
+          :tests $ [] $ %{} 'TestEntry (:name |stream-accumulation-and-error-propagation)
+            :code $ quote $ do
+              let
+                  res $ calcit.web.sse/sse-stream-response!
+                    [] $ calcit.web.http/make-header |X-Request-Id |req-sse-1
+                    fn (writer)
+                      match (calcit.web.sse/sse-write-comment! writer |keepalive)
+                        (:err err) (Result :err err)
+                        (:ok _)
+                          match
+                            calcit.web.sse/sse-write-event! writer $ calcit.web.sse/sse-event (Some |ready) (Some |1)
+                              Some $ assert-type 1000 UInt32
+                              , "|{\"ok\":true}"
+                            (:err err) (Result :err err)
+                            (:ok _)
+                              calcit.web.sse/sse-write-event! writer $ calcit.web.sse/sse-named |chunk "|line-1\nline-2"
+                match res
+                  (:err err) (raise err)
+                  (:ok resp)
+                    do
+                      assert= 200 $ :status resp
+                      assert= 4 $ .len $ :headers resp
+                      assert=
+                        HttpBody :text "|: keepalive\n\nevent: ready\nid: 1\nretry: 1000\ndata: {\"ok\":true}\n\nevent: chunk\ndata: line-1\ndata: line-2\n\n"
+                        :body resp
+              let
+                  bad-res $ calcit.web.sse/sse-stream-response! ([])
+                    fn (writer)
+                      calcit.web.sse/sse-write-event! writer $ calcit.web.sse/sse-named "|bad\nname" |payload
+                assert= true $ .err? bad-res
+            :tags $ #{} :pure
+        'sse-write-comment! $ %{} 'CodeEntry
+          :doc "|Write and flush a sanitized SSE comment/keepalive frame to an active HttpStreamWriter."
+          :code $ quote $ defn sse-write-comment! (writer comment)
+            http-stream-write! writer $ format-sse-comment comment
+          :schema $ quote $ Fn HttpStreamWriter String
+            -> $ Result Unit String
+        'sse-write-event! $ %{} 'CodeEntry
+          :doc "|Format and flush an SseEvent frame to an active HttpStreamWriter, returning Result :err if :event or :id contains CR/LF."
+          :code $ quote $ defn sse-write-event! (writer event)
+            match (format-sse-frame event)
+              (:err err) (Result :err err)
+              (:ok frame) (http-stream-write! writer frame)
+          :schema $ quote $ Fn HttpStreamWriter SseEvent
+            -> $ Result Unit String
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.sse $ :require
+          calcit.web.http :refer $ make-header
     'calcit.web.test $ %{} 'FileEntry
       :defs $ {}
         'main! $ %{} 'CodeEntry
           :doc "|Run the complete calcit.web regression suite across Native and WASI 0.3 command targets."
-          :code $ quote $ defn main! () (run-http-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
+          :code $ quote $ defn main! () (run-http-tests!) (run-sse-tests!) (run-upstream-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
           :schema $ quote $ Fn (-> Unit) (:features :io)
         'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for test runner.")
           :code $ quote $ defn reload! () &unit
@@ -2057,7 +2393,7 @@
             assert= false $ verify-shared-secret |non-empty |
           :schema $ quote $ Fn (-> Unit) (:features :io)
         'run-http-tests! $ %{} 'CodeEntry
-          :doc "|Verify calcit.web.http headers, percent-UTF-8 query, pagination, cookies, ETags, errors, and bounded body readers."
+          :doc "|Verify calcit.web.http headers, percent-UTF-8 query, pagination, cookies, ETags, errors, and bounded JSON/form body readers."
           :code $ quote $ defn run-http-tests! ()
             let
                 req $ HttpRequest :method (HttpMethod :post) :path |/api/search?q=%E4%BD%A0%E5%A5%BD+Calcit&tag=wasi&tag=web&page=2&limit=999#top :headers
@@ -2133,9 +2469,11 @@
               assert= 404 $ :status $ not-found |x
               assert= 405 $ :status $ method-not-allowed |x
               assert= 413 $ :status $ payload-too-large |x
+              assert= 415 $ :status $ unsupported-media-type |x
               assert= 422 $ :status $ unprocessable |x
               assert= 500 $ :status $ internal-error |x
               assert= 502 $ :status $ bad-gateway |x
+              assert= 504 $ :status $ gateway-timeout |x
               match (read-json-body req 64)
                 (:err _)
                   raise "|expected read-json-body to succeed within 64 bytes"
@@ -2157,6 +2495,35 @@
                   (:ok _) (raise "|expected invalid UTF-8 bytes to fail with 400")
                   (:err api-err)
                     assert= 400 $ :status api-err
+              let
+                  form-req $ HttpRequest :method (HttpMethod :post) :path |/submit :headers
+                    [] $ make-header |Content-Type "|Application/X-WWW-Form-Urlencoded; charset=UTF-8"
+                    , :body $ HttpBody :text |title=%E4%BD%A0%E5%A5%BD+WASI&role=user&role=admin
+                  no-ct-req $ HttpRequest :method (HttpMethod :post) :path |/submit :headers ([]) :body $ HttpBody :text |a=1
+                  json-ct-req $ HttpRequest :method (HttpMethod :post) :path |/submit :headers
+                    [] $ make-header |Content-Type |application/json
+                    , :body $ HttpBody :text "|{\"a\":1}"
+                match (read-form-body form-req 256)
+                  (:err _) (raise "|expected read-form-body to decode UTF-8 form")
+                  (:ok form)
+                    do
+                      assert= (Some "|你好 WASI") (query-first form |title)
+                      assert=
+                        Some $ [] |user |admin
+                        .get form |role
+                match (read-form-body form-req 10)
+                  (:ok _)
+                    raise "|expected read-form-body to reject oversized form with 413"
+                  (:err api-err)
+                    assert= 413 $ :status api-err
+                match (read-form-body no-ct-req 256)
+                  (:ok _) (raise "|expected missing Content-Type to fail with 415")
+                  (:err api-err)
+                    assert= 415 $ :status api-err
+                match (read-form-body json-ct-req 256)
+                  (:ok _) (raise "|expected wrong Content-Type to fail with 415")
+                  (:err api-err)
+                    assert= 415 $ :status api-err
           :schema $ quote $ Fn (-> Unit)
         'run-router-and-demo-tests! $ %{} 'CodeEntry
           :doc "|Verify router matching, 405 Allow, 404, CORS preflight, JWT/Cookie/Role/Cron middlewares, and demo service."
@@ -2292,17 +2659,349 @@
                       (:ok rc)
                         assert= 200 $ :status rc
           :schema $ quote $ Fn (-> Unit) (:features :io)
+        'run-sse-tests! $ %{} 'CodeEntry
+          :doc "|Verify pure WHATWG SSE frame formatting, multi-line splitting, CR/LF injection rejection, comment keepalives, and WASI-safe SSE headers across Native and WASI 0.3 command."
+          :code $ quote $ defn run-sse-tests! ()
+            assert= (Result :ok "|data: hello\n\n")
+              format-sse-frame $ sse-data |hello
+            assert= (Result :ok "|event: delta\ndata: {\"a\":1}\ndata: {\"b\":2}\n\n")
+              format-sse-frame $ sse-named |delta "|{\"a\":1}\n{\"b\":2}"
+            assert= (Result :ok "|event: tick\nid: 99\nretry: 5000\ndata: ok\n\n")
+              format-sse-frame $ sse-event (Some |tick) (Some |99)
+                Some $ assert-type 5000 UInt32
+                , |ok
+            assert= true $ .err? $ format-sse-frame (sse-named "|bad\nevent" |x)
+            assert= true $ .err? $ format-sse-frame
+              sse-event None (Some "|badid") None |x
+            assert= "|: keepalive\n\n" $ format-sse-comment |keepalive
+            let
+                hdrs $ sse-headers $ [] (make-header |X-Topic |live)
+              assert= 4 $ .len hdrs
+          :schema $ quote $ Fn (-> Unit)
+        'run-upstream-tests! $ %{} 'CodeEntry
+          :doc "|Verify pure WASI outbound HTTP UpstreamConfig builders, 7-variant UpstreamMethod, header sanitization, JSON decoding, and UpstreamErr mapping across Native and WASI 0.3 command."
+          :code $ quote $ defn run-upstream-tests! ()
+            let
+                methods $ [] (UpstreamMethod :get) (UpstreamMethod :post) (UpstreamMethod :put) (UpstreamMethod :delete) (UpstreamMethod :patch) (UpstreamMethod :head) (UpstreamMethod :options)
+                cfg0 $ default-upstream-config |inventory
+                cfg1 $ with-upstream-bearer cfg0 |tok-xyz
+                cfg2 $ with-upstream-limits cfg1 (assert-type 3000 UInt32) (assert-type 65536 UInt32)
+                resp $ UpstreamResp :body (.to-utf8-bytes "|{\"items\":[1,2]}") :headers
+                  [] $ make-upstream-header |X-Upstream-Node |edge-1
+                  , :status $ assert-type 200 UInt16
+              assert= 7 $ .len methods
+              assert= |inventory $ :upstream cfg2
+              assert= (assert-type 3000 UInt32) (:timeout-ms cfg2)
+              assert= true $ upstream-resp-ok? resp
+              assert= (Some |edge-1) (upstream-resp-header resp |x-upstream-node)
+              assert= (Result :ok "|{\"items\":[1,2]}") (upstream-resp-text resp)
+              assert= true $ .ok? $ upstream-resp-json resp
+              assert= 504 $ :status $ upstream-err->api-error (UpstreamErr :deadline)
+              assert= true $ .includes?
+                format-upstream-error $ UpstreamErr :capability-denied
+                , |CALCIT_HTTP_UPSTREAMS
+          :schema $ quote $ Fn (-> Unit)
         'unwrap-demo! $ %{} 'CodeEntry
-          :doc "|Invoke calcit.web.demo/handle-request and unwrap HttpResponse."
+          :doc "|Invoke buffered demo routes via serve-http and unwrap HttpResponse."
           :code $ quote $ defn unwrap-demo! (req)
-            match (handle-request req)
+            match
+              serve-http (demo-middlewares) (demo-core-routes) req
               (:ok resp) resp
               (:err e) (raise e)
           :schema $ quote $ Fn HttpRequest (-> HttpResponse) (:features :io)
           :tags $ #{} :internal
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.test $ :require
-          calcit.web.http :refer $ ApiError CookieSpec PageParams SameSite bad-gateway bad-request clear-cookie-header created-json default-session-cookie-spec error-response etag-matches? forbidden header headers-named html-response internal-error json-response make-header method-not-allowed no-content-response not-found not-modified-response ok-json parse-cookies parse-page-params parse-query payload-too-large percent-decode-utf8 query-first query-int read-body-text read-json-body set-cookie-header split-raw-path text-response unauthorized unprocessable with-error-request-id with-header with-headers
+          calcit.web.http :refer $ ApiError CookieSpec PageParams SameSite bad-gateway bad-request clear-cookie-header created-json default-session-cookie-spec error-response etag-matches? forbidden gateway-timeout header headers-named html-response internal-error json-response make-header method-not-allowed no-content-response not-found not-modified-response ok-json parse-cookies parse-page-params parse-query payload-too-large percent-decode-utf8 query-first query-int read-body-text read-form-body read-json-body set-cookie-header split-raw-path text-response unauthorized unprocessable unsupported-media-type with-error-request-id with-header with-headers
           calcit.web.auth :refer $ AuthPrincipal base64url->buffer buffer->base64url buffer->hex derive-ed25519-public-key hash-password hash-password-with-salt hex->buffer open-session seal-session seal-session-with-nonce sign-jwt-eddsa sign-jwt-hs256 verify-jwt-eddsa verify-jwt-hs256 verify-password verify-shared-secret
           calcit.web.router :refer $ CorsConfig Route WebContext apply-middlewares bearer-jwt-hs256-middleware bearer-or-cookie-auth-middleware cookie-session-middleware cors-middleware cron-secret-middleware default-cors-config match-route-pattern require-role-middleware route-param router-handler security-headers-middleware serve-http wrap-route wrap-routes
-          calcit.web.demo :refer $ demo-cookie-key demo-cookie-name demo-cron-secret demo-jwt-secret handle-request
+          calcit.web.sse :refer $ SseEvent format-sse-comment format-sse-frame sse-data sse-event sse-headers sse-named
+          calcit.web.upstream :refer $ UpstreamConfig UpstreamErr UpstreamHeader UpstreamMethod UpstreamResp default-upstream-config format-upstream-error make-upstream-header upstream-err->api-error upstream-resp-header upstream-resp-json upstream-resp-ok? upstream-resp-text with-upstream-bearer with-upstream-limits
+          calcit.web.demo :refer $ demo-cookie-key demo-cookie-name demo-core-routes demo-cron-secret demo-jwt-secret demo-middlewares
+    'calcit.web.upstream $ %{} 'FileEntry
+      :defs $ {}
+        'UpstreamConfig $ %{} 'CodeEntry
+          :doc "|Typed configuration for a named allowlisted WASI HTTP upstream (CALCIT_HTTP_UPSTREAMS) with default headers, timeout, and response byte cap."
+          :code $ quote $ defstruct UpstreamConfig (:upstream String)
+            :headers $ List UpstreamHeader
+            :timeout-ms UInt32
+            :max-response-bytes UInt32
+          :schema $ quote StructDef
+        'UpstreamErr $ %{} 'CodeEntry
+          :doc "|Closed outbound HTTP failure variant returned by calcit:http/upstream@0.1.0."
+          :code $ quote $ defenum UpstreamErr (:capability-denied) (:deadline) (:invalid-limit) (:invalid-target) (:request-too-large) (:response-too-large) (:transport String)
+          :schema $ quote EnumDef
+        'UpstreamHeader $ %{} 'CodeEntry
+          :doc "|Raw byte-preserving HTTP header record for calcit:http/upstream@0.1.0."
+          :code $ quote $ defstruct UpstreamHeader (:name String) (:value Buffer)
+          :schema $ quote StructDef
+        'UpstreamMethod $ %{} 'CodeEntry
+          :doc "|Full 7-variant REST HTTP method enum for calcit:http/upstream@0.1.0 in exact WIT declaration order."
+          :code $ quote $ defenum UpstreamMethod (:get) (:post) (:put) (:delete) (:patch) (:head) (:options)
+          :schema $ quote EnumDef
+        'UpstreamResp $ %{} 'CodeEntry
+          :doc "|Bounded HTTP response record returned by calcit:http/upstream@0.1.0."
+          :code $ quote $ defstruct UpstreamResp (:body Buffer)
+            :headers $ List UpstreamHeader
+            :status UInt16
+          :schema $ quote StructDef
+        'build-json-upstream-headers $ %{} 'CodeEntry
+          :doc "|Merge base and extra UpstreamHeader lists, supplying default JSON Content-Type and Accept headers when absent."
+          :code $ quote $ defn build-json-upstream-headers (base-headers extra-headers)
+            let
+                merged $ .concat base-headers extra-headers
+                with-ct $ if (has-upstream-header? merged |content-type) merged $ .concat
+                  [] $ make-upstream-header |Content-Type "|application/json; charset=utf-8"
+                  , merged
+              if (has-upstream-header? with-ct |accept) with-ct $ .concat
+                [] $ make-upstream-header |Accept |application/json
+                , with-ct
+          :schema $ quote $ Fn (List UpstreamHeader) (List UpstreamHeader)
+            -> $ List UpstreamHeader
+          :tags $ #{} :internal
+        'default-upstream-config $ %{} 'CodeEntry
+          :doc "|Construct a default UpstreamConfig for named upstream with 10000 ms timeout and 1 MiB (1048576 bytes) response limit."
+          :code $ quote $ defn default-upstream-config (upstream)
+            UpstreamConfig :upstream upstream :headers ([]) :timeout-ms (assert-type 10000 UInt32) :max-response-bytes $ assert-type 1048576 UInt32
+          :schema $ quote $ Fn String (-> UpstreamConfig)
+        'delete-upstream $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP DELETE request with an empty body to the configured named upstream."
+          :code $ quote $ defn delete-upstream (cfg path extra-headers)
+            request-upstream cfg (UpstreamMethod :delete) path extra-headers $ .to-utf8-bytes |
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader)
+            -> $ Result UpstreamResp UpstreamErr
+        'find-upstream-header-loop $ %{} 'CodeEntry
+          :doc "|Tail-recursive case-insensitive lookup of an UpstreamHeader UTF-8 value."
+          :code $ quote $ defn find-upstream-header-loop (headers idx total target-lower)
+            if (>= idx total) None $ match (.get headers idx)
+              (:none) None
+              (:some h)
+                if
+                  =
+                    ascii-lower $ :name h
+                    , target-lower
+                  match
+                    .to-utf8 $ :value h
+                    (:ok v) (Some v)
+                    (:err _) None
+                  recur headers (+ idx 1) total target-lower
+          :schema $ quote $ Fn (List UpstreamHeader) Number Number String
+            -> $ Option String
+          :tags $ #{} :internal
+        'format-upstream-error $ %{} 'CodeEntry
+          :doc "|Format an UpstreamErr variant into a deterministic diagnostic message."
+          :code $ quote $ defn format-upstream-error (err)
+            match err
+              (:capability-denied) "|upstream capability denied; check CALCIT_HTTP_UPSTREAMS allowlist"
+              (:deadline) "|upstream HTTP request timed out"
+              (:invalid-limit) "|invalid upstream timeout-ms or max-response-bytes limit"
+              (:invalid-target) "|invalid upstream name, request path, or restricted HTTP header"
+              (:request-too-large) "|upstream HTTP request body exceeds WASI limit"
+              (:response-too-large) "|upstream HTTP response body exceeds max-response-bytes limit"
+              (:transport msg) (str "|upstream HTTP transport error: " msg)
+          :schema $ quote $ Fn UpstreamErr (-> String)
+          :tests $ [] $ %{} 'TestEntry (:name |error-formatting-and-api-error-mapping)
+            :code $ quote $ do
+              assert= true $ .includes?
+                calcit.web.upstream/format-upstream-error $ calcit.web.upstream/UpstreamErr :capability-denied
+                , |CALCIT_HTTP_UPSTREAMS
+              assert= "|upstream HTTP transport error: connection refused" $ calcit.web.upstream/format-upstream-error $ calcit.web.upstream/UpstreamErr :transport "|connection refused"
+              assert= 504 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :deadline)
+              assert= 502 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :capability-denied)
+              assert= 502 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :response-too-large)
+              assert= 502 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :transport |reset)
+              assert= 413 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :request-too-large)
+              assert= 500 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :invalid-limit)
+              assert= 500 $ :status $ calcit.web.upstream/upstream-err->api-error (calcit.web.upstream/UpstreamErr :invalid-target)
+            :tags $ #{} :pure
+        'get-upstream $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP GET request to the configured named upstream."
+          :code $ quote $ defn get-upstream (cfg path extra-headers)
+            request-upstream cfg (UpstreamMethod :get) path extra-headers $ .to-utf8-bytes |
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader)
+            -> $ Result UpstreamResp UpstreamErr
+        'has-upstream-header-loop $ %{} 'CodeEntry
+          :doc "|Tail-recursive case-insensitive check for header presence in List<UpstreamHeader>."
+          :code $ quote $ defn has-upstream-header-loop (headers idx total target-lower)
+            if (>= idx total) false $ match (.get headers idx)
+              (:none) false
+              (:some h)
+                if
+                  =
+                    ascii-lower $ :name h
+                    , target-lower
+                  , true $ recur headers (+ idx 1) total target-lower
+          :schema $ quote $ Fn (List UpstreamHeader) Number Number String (-> Bool)
+          :tags $ #{} :internal
+        'has-upstream-header? $ %{} 'CodeEntry
+          :doc "|Check whether List<UpstreamHeader> contains a header matching name (ASCII case-insensitive)."
+          :code $ quote $ defn has-upstream-header? (headers name)
+            has-upstream-header-loop headers 0 (.len headers) (ascii-lower name)
+          :schema $ quote $ Fn (List UpstreamHeader) String (-> Bool)
+          :tags $ #{} :internal
+        'head-upstream $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP HEAD request to the configured named upstream."
+          :code $ quote $ defn head-upstream (cfg path extra-headers)
+            request-upstream cfg (UpstreamMethod :head) path extra-headers $ .to-utf8-bytes |
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader)
+            -> $ Result UpstreamResp UpstreamErr
+        'make-upstream-header $ %{} 'CodeEntry
+          :doc "|Construct an UpstreamHeader with CR/LF stripped from name and UTF-8 value."
+          :code $ quote $ defn make-upstream-header (name value)
+            UpstreamHeader :name (strip-header-crlf name) :value $ .to-utf8-bytes $ strip-header-crlf value
+          :schema $ quote $ Fn String String (-> UpstreamHeader)
+          :tests $ [] $ %{} 'TestEntry (:name |header-utf8-and-crlf-sanitization)
+            :code $ quote $ let
+                h $ calcit.web.upstream/make-upstream-header "|X-Trace\n" "|tok-123\nX-Injected: 1"
+                cfg0 $ calcit.web.upstream/default-upstream-config |billing
+                cfg $ calcit.web.upstream/with-upstream-bearer cfg0 |secret-jwt
+              assert= |X-Trace $ :name h
+              assert= (Result :ok "|tok-123X-Injected: 1")
+                .to-utf8 $ :value h
+              assert= |billing $ :upstream cfg
+              assert= 1 $ .len $ :headers cfg
+            :tags $ #{} :pure
+        'options-upstream $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP OPTIONS request to the configured named upstream."
+          :code $ quote $ defn options-upstream (cfg path extra-headers)
+            request-upstream cfg (UpstreamMethod :options) path extra-headers $ .to-utf8-bytes |
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader)
+            -> $ Result UpstreamResp UpstreamErr
+        'patch-upstream-json $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP PATCH request with a UTF-8 JSON body to the configured named upstream."
+          :code $ quote $ defn patch-upstream-json (cfg path extra-headers payload)
+            let
+                hdrs $ build-json-upstream-headers (:headers cfg) extra-headers
+                body $ .to-utf8-bytes $ .to-json payload
+              send-to-upstream (:upstream cfg) (UpstreamMethod :patch) path hdrs body (:timeout-ms cfg) (:max-response-bytes cfg)
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader) JsonValue
+            -> $ Result UpstreamResp UpstreamErr
+        'post-upstream-json $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP POST request with a UTF-8 JSON body to the configured named upstream."
+          :code $ quote $ defn post-upstream-json (cfg path extra-headers payload)
+            let
+                hdrs $ build-json-upstream-headers (:headers cfg) extra-headers
+                body $ .to-utf8-bytes $ .to-json payload
+              send-to-upstream (:upstream cfg) (UpstreamMethod :post) path hdrs body (:timeout-ms cfg) (:max-response-bytes cfg)
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader) JsonValue
+            -> $ Result UpstreamResp UpstreamErr
+        'put-upstream-json $ %{} 'CodeEntry
+          :doc "|Send a bounded HTTP PUT request with a UTF-8 JSON body to the configured named upstream."
+          :code $ quote $ defn put-upstream-json (cfg path extra-headers payload)
+            let
+                hdrs $ build-json-upstream-headers (:headers cfg) extra-headers
+                body $ .to-utf8-bytes $ .to-json payload
+              send-to-upstream (:upstream cfg) (UpstreamMethod :put) path hdrs body (:timeout-ms cfg) (:max-response-bytes cfg)
+          :schema $ quote $ Fn UpstreamConfig String (List UpstreamHeader) JsonValue
+            -> $ Result UpstreamResp UpstreamErr
+        'request-upstream $ %{} 'CodeEntry
+          :doc "|Execute an arbitrary 7-method HTTP request against a configured named WASI upstream."
+          :code $ quote $ defn request-upstream (cfg verb path extra-headers body)
+            let
+                merged-headers $ .concat (:headers cfg) extra-headers
+              send-to-upstream (:upstream cfg) verb path merged-headers body (:timeout-ms cfg) (:max-response-bytes cfg)
+          :schema $ quote $ Fn UpstreamConfig UpstreamMethod String (List UpstreamHeader) Buffer
+            -> $ Result UpstreamResp UpstreamErr
+        'send-to-upstream $ %{} 'CodeEntry
+          :doc "|Low-level bounded WASI outbound HTTP call routed to a named allowlisted upstream in CALCIT_HTTP_UPSTREAMS."
+          :code $ quote $ defwasm-import send-to-upstream (upstream verb path headers body timeout-ms max-bytes) |calcit:http/upstream@0.1.0 |send-to
+          :schema $ quote $ Fn String UpstreamMethod String (List UpstreamHeader) Buffer UInt32 UInt32
+            -> $ Result UpstreamResp UpstreamErr
+        'strip-header-crlf $ %{} 'CodeEntry
+          :doc "|Strip CR and LF from outbound header names and values."
+          :code $ quote $ defn strip-header-crlf (s)
+            .replace (.replace s "|" |) "|\n" |
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'upstream-err->api-error $ %{} 'CodeEntry
+          :doc "|Map an UpstreamErr failure into an HTTP gateway ApiError (504 on deadline, 413 on request-too-large, 500 on local config/target bug, 502 on upstream/capability failure)."
+          :code $ quote $ defn upstream-err->api-error (err)
+            let
+                msg $ format-upstream-error err
+              match err
+                (:deadline) (gateway-timeout msg)
+                (:request-too-large) (payload-too-large msg)
+                (:invalid-limit) (internal-error msg)
+                (:invalid-target) (internal-error msg)
+                (:capability-denied) (bad-gateway msg)
+                (:response-too-large) (bad-gateway msg)
+                (:transport _) (bad-gateway msg)
+          :schema $ quote $ Fn UpstreamErr (-> ApiError)
+        'upstream-resp-header $ %{} 'CodeEntry
+          :doc "|Look up the first response header matching name (ASCII case-insensitive) decoded as UTF-8."
+          :code $ quote $ defn upstream-resp-header (resp name)
+            let
+                hdrs $ :headers resp
+              find-upstream-header-loop hdrs 0 (.len hdrs) (ascii-lower name)
+          :schema $ quote $ Fn UpstreamResp String
+            -> $ Option String
+        'upstream-resp-json $ %{} 'CodeEntry
+          :doc "|Decode an UpstreamResp body as strict UTF-8 JSON."
+          :code $ quote $ defn upstream-resp-json (resp)
+            match (upstream-resp-text resp)
+              (:err err) (Result :err err)
+              (:ok text)
+                if (.blank? text) (Result :err "|upstream JSON response body cannot be empty")
+                  match (json:parse text)
+                    (:ok doc) (Result :ok doc)
+                    (:err msg)
+                      Result :err $ str "|invalid JSON upstream response body: " msg
+          :schema $ quote $ Fn UpstreamResp
+            -> $ Result JsonValue String
+          :tests $ [] $ %{} 'TestEntry (:name |resp-text-json-and-header-decoding)
+            :code $ quote $ let
+                ok-resp $ calcit.web.upstream/UpstreamResp :body (.to-utf8-bytes "|{\"id\":42,\"ok\":true}") :headers
+                  [] $ calcit.web.upstream/make-upstream-header |Content-Type "|application/json; charset=utf-8"
+                  , :status $ assert-type 200 UInt16
+                empty-resp $ calcit.web.upstream/UpstreamResp :body (.to-utf8-bytes |) :headers ([]) :status $ assert-type 204 UInt16
+                bad-json-resp $ calcit.web.upstream/UpstreamResp :body (.to-utf8-bytes |{broken) :headers ([]) :status $ assert-type 502 UInt16
+              assert= true $ calcit.web.upstream/upstream-resp-ok? ok-resp
+              assert= false $ calcit.web.upstream/upstream-resp-ok? bad-json-resp
+              assert= (Some "|application/json; charset=utf-8") (calcit.web.upstream/upstream-resp-header ok-resp |CONTENT-TYPE)
+              assert= (Result :ok "|{\"id\":42,\"ok\":true}") (calcit.web.upstream/upstream-resp-text ok-resp)
+              match (calcit.web.upstream/upstream-resp-json ok-resp)
+                (:err err) (raise err)
+                (:ok doc)
+                  assert=
+                    JsonValue :object $ {}
+                      |id $ JsonValue :number 42
+                      |ok $ JsonValue :bool true
+                    , doc
+              assert= true $ .err? $ calcit.web.upstream/upstream-resp-json empty-resp
+              assert= true $ .err? $ calcit.web.upstream/upstream-resp-json bad-json-resp
+            :tags $ #{} :pure
+        'upstream-resp-ok? $ %{} 'CodeEntry
+          :doc "|Return true when UpstreamResp status is in the 2xx success range (200..299)."
+          :code $ quote $ defn upstream-resp-ok? (resp)
+            and
+              >= (:status resp) 200
+              < (:status resp) 300
+          :schema $ quote $ Fn UpstreamResp (-> Bool)
+        'upstream-resp-text $ %{} 'CodeEntry
+          :doc "|Decode an UpstreamResp body Buffer into a strict UTF-8 String."
+          :code $ quote $ defn upstream-resp-text (resp)
+            match
+              .to-utf8 $ :body resp
+              (:ok text) (Result :ok text)
+              (:err msg)
+                Result :err $ str "|invalid UTF-8 upstream response body: " msg
+          :schema $ quote $ Fn UpstreamResp
+            -> $ Result String String
+        'with-upstream-bearer $ %{} 'CodeEntry
+          :doc "|Return a new UpstreamConfig with an Authorization: Bearer <token> default header appended."
+          :code $ quote $ defn with-upstream-bearer (cfg token)
+            with-upstream-headers cfg $ [] $ make-upstream-header |Authorization (str "|Bearer " token)
+          :schema $ quote $ Fn UpstreamConfig String (-> UpstreamConfig)
+        'with-upstream-headers $ %{} 'CodeEntry
+          :doc "|Return a new UpstreamConfig with additional default UpstreamHeader entries appended."
+          :code $ quote $ defn with-upstream-headers (cfg extra-headers)
+            struct-with cfg $ :headers $ .concat (:headers cfg) extra-headers
+          :schema $ quote $ Fn UpstreamConfig (List UpstreamHeader) (-> UpstreamConfig)
+        'with-upstream-limits $ %{} 'CodeEntry
+          :doc "|Return a new UpstreamConfig with explicit timeout-ms and max-response-bytes UInt32 bounds."
+          :code $ quote $ defn with-upstream-limits (cfg timeout-ms max-response-bytes)
+            UpstreamConfig :upstream (:upstream cfg) :headers (:headers cfg) :timeout-ms timeout-ms :max-response-bytes max-response-bytes
+          :schema $ quote $ Fn UpstreamConfig UInt32 UInt32 (-> UpstreamConfig)
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.upstream $ :require
+          calcit.web.http :refer $ ApiError ascii-lower bad-gateway gateway-timeout internal-error payload-too-large

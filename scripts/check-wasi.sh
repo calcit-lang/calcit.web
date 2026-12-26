@@ -9,11 +9,12 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/calcit-web-check.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "==> 1. Canonical Snapshot formatting & strict static checks"
+BEFORE_FMT_HASH="$(python3 -c 'import hashlib; print(hashlib.sha256(open("calcit.cirru","rb").read()).hexdigest())')"
 "$CALCIT_BIN" calcit.cirru edit format
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  if [[ -n "$(git status --porcelain -- calcit.cirru)" ]] && git ls-files --error-unmatch calcit.cirru >/dev/null 2>&1; then
-    git diff --exit-code -- calcit.cirru
-  fi
+AFTER_FMT_HASH="$(python3 -c 'import hashlib; print(hashlib.sha256(open("calcit.cirru","rb").read()).hexdigest())')"
+if [[ "$BEFORE_FMT_HASH" != "$AFTER_FMT_HASH" ]]; then
+  echo "error: calcit.cirru was not in canonical format (run 'calcit calcit.cirru edit format')" >&2
+  exit 1
 fi
 
 "$CALCIT_BIN" calcit.cirru --check-only --all-defs --include-tests --deny-migration-warnings --summary-only
@@ -35,7 +36,7 @@ echo "==> 2. Pure definition-attached tests & Markdown documentation check"
 "$CALCIT_BIN" calcit.cirru test --tag pure --require-match
 "$CALCIT_BIN" calcit.cirru docs check-md README.md --dep ./ --failures-only
 
-echo "==> 3. Compile & execute WASI 0.3 command test suite (auto-composed with calcit.std 0.7.0)"
+echo "==> 3. Compile & execute WASI 0.3 command test suite (auto-composed with calcit.std 0.8.0)"
 "$CALCIT_BIN" calcit.cirru wasi -o "$TMP_DIR/calcit-web-test.wasm"
 if command -v wasm-tools >/dev/null 2>&1; then
   wasm-tools validate --features all "$TMP_DIR/calcit-web-test.wasm"
@@ -68,6 +69,46 @@ if command -v wasm-tools >/dev/null 2>&1; then
   echo "Validated composed WASI 0.2 HTTP component (zero unsatisfied custom imports)"
 fi
 
+if command -v wasmtime >/dev/null 2>&1; then
+  echo "==> 4b. Execute live Wasmtime HTTP & SSE streaming smoke test"
+  WT_PORT="${CALCIT_WEB_WASMTIME_PORT:-18792}"
+  wasmtime serve --addr "127.0.0.1:$WT_PORT" "$TMP_DIR/calcit-web-demo-http.wasm" >"$TMP_DIR/wasmtime-serve.log" 2>&1 &
+  WT_PID=$!
+  cleanup_wasmtime() {
+    kill "$WT_PID" >/dev/null 2>&1 || true
+    wait "$WT_PID" >/dev/null 2>&1 || true
+  }
+
+  WT_READY=0
+  for _ in $(seq 1 50); do
+    if curl -fsS "http://127.0.0.1:$WT_PORT/health" >/dev/null 2>&1; then
+      WT_READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$WT_READY" != "1" ]]; then
+    cat "$TMP_DIR/wasmtime-serve.log" >&2 || true
+    cleanup_wasmtime
+    echo "error: wasmtime serve failed to become ready" >&2
+    exit 1
+  fi
+
+  WT_SSE_HDRS="$TMP_DIR/wt-sse.hdrs"
+  WT_SSE_BODY="$(curl -fsS -N -D "$WT_SSE_HDRS" "http://127.0.0.1:$WT_PORT/api/events?topic=wasmtime")"
+  grep -iq '^content-type: text/event-stream; charset=utf-8' "$WT_SSE_HDRS"
+  grep -iq '^cache-control: no-cache, no-transform' "$WT_SSE_HDRS"
+  [[ "$WT_SSE_BODY" == *"event: connected"* ]]
+  [[ "$WT_SSE_BODY" == *"id: evt-1"* ]]
+  [[ "$WT_SSE_BODY" == *"retry: 3000"* ]]
+  [[ "$WT_SSE_BODY" == *"event: message"* ]]
+  [[ "$WT_SSE_BODY" == *"id: evt-2"* ]]
+  [[ "$WT_SSE_BODY" == *'"topic":"wasmtime"'* ]]
+
+  cleanup_wasmtime
+  echo "Live Wasmtime HTTP & SSE streaming smoke test passed!"
+fi
+
 HOST_DYLIB="${CALCIT_WASI_HOST_DYLIB:-}"
 if [[ -z "$HOST_DYLIB" ]]; then
   for candidate in \
@@ -86,10 +127,10 @@ fi
 
 if [[ -n "$HOST_DYLIB" && -f "$HOST_DYLIB" ]]; then
   echo "==> 5. Execute Native calcit_wasmtime auto-bridge regression ($HOST_DYLIB)"
-  CALCIT_WASI_HOST_DYLIB="$HOST_DYLIB" "$CALCIT_BIN" calcit.cirru test --require-match
-  CALCIT_WASI_HOST_DYLIB="$HOST_DYLIB" "$CALCIT_BIN" calcit.cirru
+  "$CALCIT_BIN" calcit.cirru test --require-match
+  "$CALCIT_BIN" calcit.cirru
 else
-  echo "==> 5. Skip Native calcit_wasmtime bridge (set CALCIT_WASI_HOST_DYLIB=/path/to/libcalcit_wasmtime.{dylib,so} to enable)"
+  echo "==> 5. Skip Native calcit_wasmtime bridge (install calcit_wasmtime or set CALCIT_WASI_HOST_DYLIB to enable)"
 fi
 
 SPIN_BIN="${SPIN_BIN:-}"
@@ -102,13 +143,13 @@ if [[ -z "$SPIN_BIN" ]]; then
 fi
 
 if [[ -n "$SPIN_BIN" && -x "$SPIN_BIN" ]]; then
-  echo "==> 6. Execute live Spin HTTP smoke test ($SPIN_BIN)"
+  echo "==> 6. Execute live Spin HTTP & SSE streaming smoke test ($SPIN_BIN)"
   cat <<EOF > "$TMP_DIR/spin.toml"
 spin_manifest_version = 2
 
 [application]
 name = "calcit-web-demo"
-version = "0.1.0"
+version = "0.2.0"
 
 [[trigger.http]]
 route = "/..."
@@ -144,6 +185,17 @@ EOF
   HEALTH_OUT="$(curl -fsS "http://127.0.0.1:$PORT/health")"
   [[ "$HEALTH_OUT" == *'"healthy"'* ]]
 
+  SPIN_SSE_HDRS="$TMP_DIR/spin-sse.hdrs"
+  SPIN_SSE_BODY="$(curl -fsS -N -D "$SPIN_SSE_HDRS" "http://127.0.0.1:$PORT/api/events?topic=spin")"
+  grep -iq '^content-type: text/event-stream; charset=utf-8' "$SPIN_SSE_HDRS"
+  grep -iq '^cache-control: no-cache, no-transform' "$SPIN_SSE_HDRS"
+  [[ "$SPIN_SSE_BODY" == *"event: connected"* ]]
+  [[ "$SPIN_SSE_BODY" == *"id: evt-1"* ]]
+  [[ "$SPIN_SSE_BODY" == *"retry: 3000"* ]]
+  [[ "$SPIN_SSE_BODY" == *"event: message"* ]]
+  [[ "$SPIN_SSE_BODY" == *"id: evt-2"* ]]
+  [[ "$SPIN_SSE_BODY" == *'"topic":"spin"'* ]]
+
   LOGIN_HDRS="$TMP_DIR/login.hdrs"
   LOGIN_OUT="$(curl -fsS -D "$LOGIN_HDRS" -X POST -H "Content-Type: application/json" \
     -d '{"username":"admin","password":"correct-horse-battery-staple"}' \
@@ -168,7 +220,7 @@ for line in open(sys.argv[1]):
   [[ "$CRON_200" == *'"cron-tick"'* ]]
 
   cleanup_spin
-  echo "Live Spin HTTP smoke test passed!"
+  echo "Live Spin HTTP & SSE streaming smoke test passed!"
 else
   echo "==> 6. Skip live Spin smoke test (spin not installed)"
 fi
