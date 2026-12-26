@@ -1,0 +1,6 @@
+.calcit/
+.spin/
+js-out/
+target/
+*.wasm
+.DS_Store

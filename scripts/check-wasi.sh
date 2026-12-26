@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+CALCIT_BIN="${CALCIT_BIN:-calcit}"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/calcit-web-check.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "==> 1. Canonical Snapshot formatting & strict static checks"
+"$CALCIT_BIN" calcit.cirru edit format
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -n "$(git status --porcelain -- calcit.cirru)" ]] && git ls-files --error-unmatch calcit.cirru >/dev/null 2>&1; then
+    git diff --exit-code -- calcit.cirru
+  fi
+fi
+
+"$CALCIT_BIN" calcit.cirru --check-only --all-defs --include-tests --deny-migration-warnings --summary-only
+"$CALCIT_BIN" --entry http-demo calcit.cirru --check-only
+
+COVERAGE_JSON="$("$CALCIT_BIN" calcit.cirru analyze weak-types --only coverage --summary-only --format json)"
+echo "$COVERAGE_JSON"
+python3 -c '
+import json, sys
+doc = json.loads(sys.argv[1])
+levels = doc["data"]["summary"]["levels"]
+assert levels["partial"] == 0 and levels["none"] == 0 and levels["full"] > 0, levels
+' "$COVERAGE_JSON"
+echo "Verified 100% full static type coverage"
+
+"$CALCIT_BIN" calcit.cirru analyze weak-types --only schema-dynamic,unresolved-type-slot,code-dynamic --summary-only
+
+echo "==> 2. Pure definition-attached tests & Markdown documentation check"
+"$CALCIT_BIN" calcit.cirru test --tag pure --require-match
+"$CALCIT_BIN" calcit.cirru docs check-md README.md --dep ./ --failures-only
+
+echo "==> 3. Compile & execute WASI 0.3 command test suite (auto-composed with calcit.std 0.7.0)"
+"$CALCIT_BIN" calcit.cirru wasi -o "$TMP_DIR/calcit-web-test.wasm"
+if command -v wasm-tools >/dev/null 2>&1; then
+  wasm-tools validate --features all "$TMP_DIR/calcit-web-test.wasm"
+fi
+if command -v wasmtime >/dev/null 2>&1; then
+  wasmtime run \
+    -S p3 \
+    -W component-model-more-async-builtins=y \
+    -W component-model-async-stackful=y \
+    "$TMP_DIR/calcit-web-test.wasm"
+else
+  echo "Skip wasmtime execution (wasmtime not found in PATH)"
+fi
+
+echo "==> 4. Compile & validate WASI 0.2 HTTP component (--entry http-demo --world http)"
+"$CALCIT_BIN" calcit.cirru wasi --entry http-demo --world http -o "$TMP_DIR/calcit-web-demo-http.wasm"
+if command -v wasm-tools >/dev/null 2>&1; then
+  wasm-tools validate --features all "$TMP_DIR/calcit-web-demo-http.wasm"
+  WIT_SUMMARY="$(wasm-tools component wit "$TMP_DIR/calcit-web-demo-http.wasm")"
+  if [[ "$WIT_SUMMARY" != *"export wasi:http/incoming-handler@0.2.12;"* ]]; then
+    echo "error: HTTP component missing export wasi:http/incoming-handler@0.2.12" >&2
+    echo "$WIT_SUMMARY" >&2
+    exit 1
+  fi
+  if [[ "$WIT_SUMMARY" == *"import calcit:std-crypto/ops@0.1.0;"* ]]; then
+    echo "error: HTTP component left calcit:std-crypto/ops@0.1.0 unsatisfied" >&2
+    echo "$WIT_SUMMARY" >&2
+    exit 1
+  fi
+  echo "Validated composed WASI 0.2 HTTP component (zero unsatisfied custom imports)"
+fi
+
+HOST_DYLIB="${CALCIT_WASI_HOST_DYLIB:-}"
+if [[ -z "$HOST_DYLIB" ]]; then
+  for candidate in \
+    "$ROOT_DIR/.calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.dylib" \
+    "$ROOT_DIR/.calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.so" \
+    "$ROOT_DIR/../calcit_wasmtime/dylibs/libcalcit_wasmtime.dylib" \
+    "$ROOT_DIR/../calcit_wasmtime/dylibs/libcalcit_wasmtime.so" \
+    "$HOME/.config/calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.dylib" \
+    "$HOME/.config/calcit/modules/calcit_wasmtime/dylibs/libcalcit_wasmtime.so"; do
+    if [[ -f "$candidate" ]]; then
+      HOST_DYLIB="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -n "$HOST_DYLIB" && -f "$HOST_DYLIB" ]]; then
+  echo "==> 5. Execute Native calcit_wasmtime auto-bridge regression ($HOST_DYLIB)"
+  CALCIT_WASI_HOST_DYLIB="$HOST_DYLIB" "$CALCIT_BIN" calcit.cirru test --require-match
+  CALCIT_WASI_HOST_DYLIB="$HOST_DYLIB" "$CALCIT_BIN" calcit.cirru
+else
+  echo "==> 5. Skip Native calcit_wasmtime bridge (set CALCIT_WASI_HOST_DYLIB=/path/to/libcalcit_wasmtime.{dylib,so} to enable)"
+fi
+
+SPIN_BIN="${SPIN_BIN:-}"
+if [[ -z "$SPIN_BIN" ]]; then
+  if command -v spin >/dev/null 2>&1; then
+    SPIN_BIN="$(command -v spin)"
+  elif [[ -x "$HOME/.local/bin/spin" ]]; then
+    SPIN_BIN="$HOME/.local/bin/spin"
+  fi
+fi
+
+if [[ -n "$SPIN_BIN" && -x "$SPIN_BIN" ]]; then
+  echo "==> 6. Execute live Spin HTTP smoke test ($SPIN_BIN)"
+  cat <<EOF > "$TMP_DIR/spin.toml"
+spin_manifest_version = 2
+
+[application]
+name = "calcit-web-demo"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/..."
+component = "web"
+
+[component.web]
+source = "calcit-web-demo-http.wasm"
+EOF
+
+  PORT="${CALCIT_WEB_SPIN_PORT:-18793}"
+  "$SPIN_BIN" up --from "$TMP_DIR/spin.toml" --listen "127.0.0.1:$PORT" --state-dir "$TMP_DIR/.spin" >"$TMP_DIR/spin.log" 2>&1 &
+  SPIN_PID=$!
+  cleanup_spin() {
+    kill "$SPIN_PID" >/dev/null 2>&1 || true
+    wait "$SPIN_PID" >/dev/null 2>&1 || true
+  }
+
+  READY=0
+  for _ in $(seq 1 50); do
+    if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$READY" != "1" ]]; then
+    cat "$TMP_DIR/spin.log" >&2 || true
+    cleanup_spin
+    echo "error: Spin HTTP server failed to become ready" >&2
+    exit 1
+  fi
+
+  HEALTH_OUT="$(curl -fsS "http://127.0.0.1:$PORT/health")"
+  [[ "$HEALTH_OUT" == *'"healthy"'* ]]
+
+  LOGIN_HDRS="$TMP_DIR/login.hdrs"
+  LOGIN_OUT="$(curl -fsS -D "$LOGIN_HDRS" -X POST -H "Content-Type: application/json" \
+    -d '{"username":"admin","password":"correct-horse-battery-staple"}' \
+    "http://127.0.0.1:$PORT/auth/login")"
+  TOKEN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$LOGIN_OUT")"
+  COOKIE_PAIR="$(python3 -c '
+import sys
+for line in open(sys.argv[1]):
+    if line.lower().startswith("set-cookie:"):
+        print(line.split(":", 1)[1].strip().split(";", 1)[0])
+        break
+' "$LOGIN_HDRS")"
+
+  ME_JWT="$(curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/me")"
+  [[ "$ME_JWT" == *'"subject":"admin"'* ]]
+  ME_COOKIE="$(curl -fsS -H "Cookie: $COOKIE_PAIR" "http://127.0.0.1:$PORT/api/me")"
+  [[ "$ME_COOKIE" == *'"subject":"admin"'* ]]
+
+  CRON_401="$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$PORT/_internal/cron/tick")"
+  [[ "$CRON_401" == "401" ]]
+  CRON_200="$(curl -fsS -X POST -H "X-Cron-Secret: spin-demo-cron-secret-2026" "http://127.0.0.1:$PORT/_internal/cron/tick")"
+  [[ "$CRON_200" == *'"cron-tick"'* ]]
+
+  cleanup_spin
+  echo "Live Spin HTTP smoke test passed!"
+else
+  echo "==> 6. Skip live Spin smoke test (spin not installed)"
+fi
+
+echo "==> All calcit.web checks passed!"

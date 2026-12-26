@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Static Check & WASI Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: calcit-lang/setup-calcit@v1.6.1
+        with:
+          tools: calcit,caps
+          deps-file: deps.cirru
+          caps-version: "0.3.0"
+
+      - name: Install Wasmtime v50.0.0 and wasm-tools v1.246.2
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasmtime-v50.0.0-x86_64-linux.tar.xz \
+            | tar -xJ -C /tmp
+          sudo install -m 0755 /tmp/wasmtime-v50.0.0-x86_64-linux/wasmtime /usr/local/bin/wasmtime
+          curl -fsSL https://github.com/bytecodealliance/wasm-tools/releases/download/v1.246.2/wasm-tools-1.246.2-x86_64-linux.tar.gz \
+            | tar -xz -C /tmp
+          sudo install -m 0755 /tmp/wasm-tools-1.246.2-x86_64-linux/wasm-tools /usr/local/bin/wasm-tools
+          wasmtime --version
+          wasm-tools --version
+
+      - name: Install dependencies with caps
+        run: caps --strict --ci --locked
+
+      - name: Run full calcit.web WASI & type-coverage verification
+        run: bash scripts/check-wasi.sh

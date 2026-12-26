@@ -1,0 +1,2308 @@
+
+{}
+  :about "|Machine-generated snapshot. Do not edit directly — changes will be overwritten. Use `calcit query` to inspect and `calcit edit`/`calcit tree` to modify. Run `calcit docs agents --contract` before mutations; use `--full` for first orientation or changed contract digest. Manual edits must follow format and schema conventions, then run `calcit edit format`."
+  :package |calcit.web
+  :entries $ {}
+    :default $ {} (:init-fn 'calcit.web.test/main!) (:reload-fn 'calcit.web.test/reload!) (:target :native)
+      :modules $ []
+    :http-demo $ {} (:description "|WASI HTTP 0.2 demo service") (:init-fn 'calcit.web.demo/handle-request) (:reload-fn 'calcit.web.demo/reload!) (:target :native)
+      :modules $ []
+  :files $ {}
+    'calcit.web.auth $ %{} 'FileEntry
+      :defs $ {}
+        'AuthPrincipal $ %{} 'CodeEntry
+          :doc "|Authenticated caller identity carried across JWTs, encrypted session cookies, and WebContext."
+          :code $ quote $ defstruct AuthPrincipal (:subject String)
+            :roles $ List String
+            :issued-at-ms Number
+            :expires-at-ms Number
+            :session-id String
+          :schema $ quote StructDef
+        'base64url->buffer $ %{} 'CodeEntry
+          :doc "|Strictly decode RFC 4648 §5 Base64URL into an immutable Buffer."
+          :code $ quote $ defn base64url->buffer (s)
+            if (.empty? s)
+              Result :ok $ &buffer
+              match (base64url-decode-bytes s)
+                (:err msg) (Result :err msg)
+                (:ok bs)
+                  hex->buffer $ hex-encode-bytes bs
+          :schema $ quote $ Fn String
+            -> $ Result Buffer String
+        'buffer->base64url $ %{} 'CodeEntry
+          :doc "|Encode an immutable Buffer as unpadded RFC 4648 §5 Base64URL."
+          :code $ quote $ defn buffer->base64url (buf)
+            if
+              = (.len buf) 0
+              , | $ match
+                hex-decode-bytes $ buffer->hex buf
+                (:ok bs) (base64url-encode-bytes bs)
+                (:err _) |
+          :schema $ quote $ Fn Buffer (-> String)
+          :tests $ [] $ %{} 'TestEntry (:name |rfc4648-vectors)
+            :code $ quote $ do
+              assert= | $ calcit.web.auth/buffer->base64url $ &buffer
+              assert= |Zg $ calcit.web.auth/buffer->base64url $ .to-utf8-bytes |f
+              assert= |Zm9vYmFy $ calcit.web.auth/buffer->base64url $ .to-utf8-bytes |foobar
+              assert= |-_8 $ calcit.web.auth/buffer->base64url $ &buffer 251 255
+              assert=
+                Result :ok $ &buffer 251 255
+                calcit.web.auth/base64url->buffer |-_8
+            :tags $ #{} :pure
+        'buffer->hex $ %{} 'CodeEntry
+          :doc "|Encode an immutable Buffer into a lowercase hexadecimal String."
+          :code $ quote $ defn buffer->hex (buf)
+            if
+              = (.len buf) 0
+              , | $ let
+                  edn $ .trim (format-cirru-edn buf true) "|\n"
+                if (.starts-with? edn "|buf ") (.strip-prefix edn "|buf ") |
+          :schema $ quote $ Fn Buffer (-> String)
+        'decode-and-check-principal $ %{} 'CodeEntry
+          :doc "|Decode verified JWT payload claims and enforce expires-at-ms > now-ms."
+          :code $ quote $ defn decode-and-check-principal (payload-b64 now-ms)
+            match (base64url-decode payload-b64)
+              (:err msg)
+                Result :err $ str "|invalid JWT payload encoding: " msg
+              (:ok payload-text)
+                match (json:parse payload-text)
+                  (:err msg)
+                    Result :err $ str "|invalid JWT payload JSON: " msg
+                  (:ok doc)
+                    match (json->principal doc)
+                      (:err msg) (Result :err msg)
+                      (:ok principal)
+                        if
+                          > (:expires-at-ms principal) now-ms
+                          Result :ok principal
+                          Result :err "|JWT has expired"
+          :schema $ quote $ Fn String Number
+            -> $ Result AuthPrincipal String
+          :tags $ #{} :internal
+        'decode-json-roles-loop $ %{} 'CodeEntry
+          :doc "|Validate and extract List<String> from JsonValue array."
+          :code $ quote $ defn decode-json-roles-loop (xs idx total acc)
+            if (>= idx total) (Result :ok acc)
+              match (.get xs idx)
+                (:none) (Result :ok acc)
+                (:some item)
+                  match item
+                    (:string r)
+                      recur xs (+ idx 1) total $ .append acc r
+                    _ $ Result :err "|invalid 'roles' claim: expected array of strings"
+          :schema $ quote $ Fn (List JsonValue) Number Number (List String)
+            -> $ Result (List String) String
+          :tags $ #{} :internal
+        'derive-ed25519-public-key $ %{} 'CodeEntry
+          :doc "|Derive 32-byte Ed25519 verifying public key from a 32-byte Ed25519 secret seed."
+          :code $ quote $ defn derive-ed25519-public-key (seed32) (ed25519-public-key seed32)
+          :schema $ quote $ Fn Buffer
+            -> $ Result Buffer String
+        'encode-jwt-header $ %{} 'CodeEntry
+          :doc "|Encode a canonical JWT JOSE header as unpadded Base64URL."
+          :code $ quote $ defn encode-jwt-header (alg)
+            let
+                hdr $ JsonValue :object $ {}
+                  |alg $ JsonValue :string alg
+                  |typ $ JsonValue :string |JWT
+              base64url-encode $ .to-json hdr
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'finite-timestamp? $ %{} 'CodeEntry
+          :doc "|Check that a numeric timestamp is finite and within safe IEEE-754 bounds."
+          :code $ quote $ defn finite-timestamp? (n)
+            and (= n n) (> n -9007199254740991) (< n 9007199254740991)
+          :schema $ quote $ Fn Number (-> Bool)
+          :tags $ #{} :internal
+        'hash-password $ %{} 'CodeEntry
+          :doc "|Hash a UTF-8 password with Argon2id using 16 cryptographically secure random salt bytes."
+          :code $ quote $ defn hash-password (password)
+            match (&secure-random-bytes Result 16 "|secure-random-bytes failed")
+              (:err msg) (Result :err msg)
+              (:ok salt) (hash-password-with-salt password salt)
+          :schema $ quote $ Fn String
+            -> $ Result String String
+            :features :io
+        'hash-password-with-salt $ %{} 'CodeEntry
+          :doc "|Deterministically hash a UTF-8 password with Argon2id (m=19456 KiB, t=2, p=1) using an explicit salt (>= 8 bytes)."
+          :code $ quote $ defn hash-password-with-salt (password salt)
+            argon2id-hash (.to-utf8-bytes password) salt
+          :schema $ quote $ Fn String Buffer
+            -> $ Result String String
+        'hex->buffer $ %{} 'CodeEntry
+          :doc "|Strictly decode an even-length hexadecimal String into an immutable Buffer."
+          :code $ quote $ defn hex->buffer (hex-str)
+            if
+              = (.len hex-str) 0
+              Result :ok $ &buffer
+              match (hex-decode-bytes hex-str)
+                (:err msg) (Result :err msg)
+                (:ok _)
+                  try-parse-cirru-edn-as (str "|buf " hex-str) Buffer
+          :schema $ quote $ Fn String
+            -> $ Result Buffer String
+        'json->principal $ %{} 'CodeEntry
+          :doc "|Strictly decode AuthPrincipal claims from JsonValue."
+          :code $ quote $ defn json->principal (doc)
+            match doc
+              (:object obj)
+                match (.get obj |sub)
+                  (:some sub-jv)
+                    match sub-jv
+                      (:string sub)
+                        if (.empty? sub) (Result :err "|invalid 'sub' claim: subject cannot be empty")
+                          match (.get obj |roles)
+                            (:some roles-jv)
+                              match roles-jv
+                                (:array raw-roles)
+                                  match
+                                    decode-json-roles-loop raw-roles 0 (.len raw-roles) ([])
+                                    (:err e) (Result :err e)
+                                    (:ok roles)
+                                      match (.get obj |iat_ms)
+                                        (:some iat-jv)
+                                          match iat-jv
+                                            (:number iat)
+                                              if
+                                                not $ finite-timestamp? iat
+                                                Result :err "|invalid 'iat_ms' claim"
+                                                match (.get obj |exp_ms)
+                                                  (:some exp-jv)
+                                                    match exp-jv
+                                                      (:number exp)
+                                                        if
+                                                          not $ finite-timestamp? exp
+                                                          Result :err "|invalid 'exp_ms' claim"
+                                                          match (.get obj |sid)
+                                                            (:some sid-jv)
+                                                              match sid-jv
+                                                                (:string sid)
+                                                                  Result :ok $ AuthPrincipal :subject sub :roles roles :issued-at-ms iat :expires-at-ms exp :session-id sid
+                                                                _ $ Result :err "|invalid 'sid' claim: expected string"
+                                                            (:none) (Result :err "|missing 'sid' claim")
+                                                      _ $ Result :err "|invalid 'exp_ms' claim: expected number"
+                                                  (:none) (Result :err "|missing 'exp_ms' claim")
+                                            _ $ Result :err "|invalid 'iat_ms' claim: expected number"
+                                        (:none) (Result :err "|missing 'iat_ms' claim")
+                                _ $ Result :err "|invalid 'roles' claim: expected array"
+                            (:none) (Result :err "|missing 'roles' claim")
+                      _ $ Result :err "|invalid 'sub' claim: expected string"
+                  (:none) (Result :err "|missing 'sub' claim")
+              _ $ Result :err "|expected JSON object for AuthPrincipal claims"
+          :schema $ quote $ Fn JsonValue
+            -> $ Result AuthPrincipal String
+          :tags $ #{} :internal
+        'open-session $ %{} 'CodeEntry
+          :doc "|Decrypt and authenticate a ChaCha20-Poly1305 session token with cookie-name AAD and verify expires-at-ms > now-ms."
+          :code $ quote $ defn open-session (key32 cookie-name token now-ms)
+            cond
+                not $ = (.len key32) 32
+                Result :err "|ChaCha20-Poly1305 session key must be 32 bytes"
+              (.empty? cookie-name) (Result :err "|session cookie-name AAD cannot be empty")
+              true $ let
+                  parts $ .split token |.
+                if
+                  not $ = (.len parts) 2
+                  Result :err "|invalid session token format: expected <nonce>.<ciphertext>"
+                  let
+                      nonce-b64 $ .unwrap-or (.get parts 0) |
+                      ct-b64 $ .unwrap-or (.get parts 1) |
+                    if
+                      or (.empty? nonce-b64) (.empty? ct-b64)
+                      Result :err "|invalid session token format: empty segment"
+                      match (base64url->buffer nonce-b64)
+                        (:err msg)
+                          Result :err $ str "|invalid session nonce encoding: " msg
+                        (:ok nonce12)
+                          if
+                            not $ = (.len nonce12) 12
+                            Result :err "|invalid session nonce length: expected 12 bytes"
+                            match (base64url->buffer ct-b64)
+                              (:err msg)
+                                Result :err $ str "|invalid session ciphertext encoding: " msg
+                              (:ok ciphertext)
+                                match
+                                  chacha20-poly1305-open key32 nonce12 (.to-utf8-bytes cookie-name) ciphertext
+                                  (:err msg) (Result :err msg)
+                                  (:ok plain-buf)
+                                    match (.to-utf8 plain-buf)
+                                      (:err msg) (Result :err msg)
+                                      (:ok plain-text)
+                                        match (json:parse plain-text)
+                                          (:err msg) (Result :err msg)
+                                          (:ok doc)
+                                            match (json->principal doc)
+                                              (:err msg) (Result :err msg)
+                                              (:ok principal)
+                                                if
+                                                  > (:expires-at-ms principal) now-ms
+                                                  Result :ok principal
+                                                  Result :err "|session has expired"
+          :schema $ quote $ Fn Buffer String String Number
+            -> $ Result AuthPrincipal String
+        'principal->json $ %{} 'CodeEntry
+          :doc "|Serialize AuthPrincipal into canonical JWT / session JsonValue claims."
+          :code $ quote $ defn principal->json (p)
+            let
+                role-items $ .map (:roles p)
+                  fn (r)
+                    fn-type $ Fn String $ -> JsonValue
+                    JsonValue :string r
+              JsonValue :object $ {}
+                |sub $ JsonValue :string $ :subject p
+                |roles $ JsonValue :array role-items
+                |iat_ms $ JsonValue :number $ :issued-at-ms p
+                |exp_ms $ JsonValue :number $ :expires-at-ms p
+                |sid $ JsonValue :string $ :session-id p
+          :schema $ quote $ Fn AuthPrincipal (-> JsonValue)
+          :tags $ #{} :internal
+        'seal-session $ %{} 'CodeEntry
+          :doc "|Encrypt AuthPrincipal into <b64url(nonce12)>.<b64url(ciphertext)> with 12 random nonce bytes and cookie-name AAD."
+          :code $ quote $ defn seal-session (key32 cookie-name principal)
+            match (&secure-random-bytes Result 12 "|secure-random-bytes failed")
+              (:err msg) (Result :err msg)
+              (:ok nonce12) (seal-session-with-nonce key32 nonce12 cookie-name principal)
+          :schema $ quote $ Fn Buffer String AuthPrincipal
+            -> $ Result String String
+            :features :io
+        'seal-session-with-nonce $ %{} 'CodeEntry
+          :doc "|Encrypt AuthPrincipal with ChaCha20-Poly1305 using explicit 12-byte nonce and cookie-name UTF-8 bytes as AAD."
+          :code $ quote $ defn seal-session-with-nonce (key32 nonce12 cookie-name principal)
+            cond
+                not $ = (.len key32) 32
+                Result :err "|ChaCha20-Poly1305 session key must be 32 bytes"
+              (not (= (.len nonce12) 12))
+                Result :err "|ChaCha20-Poly1305 session nonce must be 12 bytes"
+              (.empty? cookie-name) (Result :err "|session cookie-name AAD cannot be empty")
+              true $ let
+                  plaintext $ .to-utf8-bytes $ .to-json (principal->json principal)
+                  aad $ .to-utf8-bytes cookie-name
+                match (chacha20-poly1305-seal key32 nonce12 aad plaintext)
+                  (:err msg) (Result :err msg)
+                  (:ok ciphertext)
+                    Result :ok $ str (buffer->base64url nonce12) |. $ buffer->base64url ciphertext
+          :schema $ quote $ Fn Buffer Buffer String AuthPrincipal
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |chacha20-aad-session)
+            :code $ quote $ let
+                key32 $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                nonce12 $ .to-utf8-bytes |unique-nonce
+                p $ calcit.web.auth/AuthPrincipal :subject |u2 :roles ([] |user) :issued-at-ms 1000 :expires-at-ms 5000 :session-id |s2
+              match (calcit.web.auth/seal-session-with-nonce key32 nonce12 |cw_session p)
+                (:err e) (raise e)
+                (:ok tok)
+                  do
+                    assert= (Result :ok p) (calcit.web.auth/open-session key32 |cw_session tok 2000)
+                    assert= true $ .err? $ calcit.web.auth/open-session key32 |wrong_aad tok 2000
+                    assert= true $ .err? $ calcit.web.auth/open-session key32 |cw_session tok 5000
+            :tags $ #{} :crypto
+        'sign-jwt-eddsa $ %{} 'CodeEntry
+          :doc "|Sign an AuthPrincipal as a compact EdDSA (Ed25519) JWT using a 32-byte secret seed."
+          :code $ quote $ defn sign-jwt-eddsa (seed32 principal)
+            let
+                header-b64 $ encode-jwt-header |EdDSA
+                payload-b64 $ base64url-encode $ .to-json (principal->json principal)
+                signing-input $ str header-b64 |. payload-b64
+              match
+                ed25519-sign seed32 $ .to-utf8-bytes signing-input
+                (:err msg) (Result :err msg)
+                (:ok sig64)
+                  Result :ok $ str signing-input |. $ buffer->base64url sig64
+          :schema $ quote $ Fn Buffer AuthPrincipal
+            -> $ Result String String
+        'sign-jwt-hs256 $ %{} 'CodeEntry
+          :doc "|Sign an AuthPrincipal as a compact HS256 JWT using HMAC-SHA256."
+          :code $ quote $ defn sign-jwt-hs256 (secret principal)
+            if
+              = (.len secret) 0
+              Result :err "|JWT HS256 secret cannot be empty"
+              let
+                  header-b64 $ encode-jwt-header |HS256
+                  payload-b64 $ base64url-encode $ .to-json (principal->json principal)
+                  signing-input $ str header-b64 |. payload-b64
+                  mac $ hmac-sha256 secret $ .to-utf8-bytes signing-input
+                Result :ok $ str signing-input |. $ buffer->base64url mac
+          :schema $ quote $ Fn Buffer AuthPrincipal
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |hs256-roundtrip-and-expiry)
+            :code $ quote $ let
+                secret $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                p $ calcit.web.auth/AuthPrincipal :subject |u1 :roles ([] |admin) :issued-at-ms 1000 :expires-at-ms 5000 :session-id |s1
+              match (calcit.web.auth/sign-jwt-hs256 secret p)
+                (:err e) (raise e)
+                (:ok jwt)
+                  do
+                    assert= (Result :ok p) (calcit.web.auth/verify-jwt-hs256 secret jwt 2000)
+                    assert= true $ .err? $ calcit.web.auth/verify-jwt-hs256 secret jwt 5000
+            :tags $ #{} :crypto
+        'split-jwt-parts $ %{} 'CodeEntry
+          :doc "|Split a compact JWS string into [header, payload, signature]."
+          :code $ quote $ defn split-jwt-parts (token)
+            let
+                parts $ .split token |.
+              if
+                not $ = (.len parts) 3
+                Result :err "|invalid JWT format: expected 3 dot-separated segments"
+                let
+                    h $ .unwrap-or (.get parts 0) |
+                    p $ .unwrap-or (.get parts 1) |
+                    s $ .unwrap-or (.get parts 2) |
+                  if
+                    or (.empty? h) (.empty? p) (.empty? s)
+                    Result :err "|invalid JWT format: empty segment"
+                    Result :ok parts
+          :schema $ quote $ Fn String
+            -> $ Result (List String) String
+          :tags $ #{} :internal
+        'verify-jwt-eddsa $ %{} 'CodeEntry
+          :doc "|Verify an EdDSA (Ed25519) JWT against a 32-byte public key and check expires-at-ms > now-ms."
+          :code $ quote $ defn verify-jwt-eddsa (pubkey32 token now-ms)
+            match (split-jwt-parts token)
+              (:err msg) (Result :err msg)
+              (:ok parts)
+                let
+                    header-b64 $ .unwrap-or (.get parts 0) |
+                    payload-b64 $ .unwrap-or (.get parts 1) |
+                    sig-b64 $ .unwrap-or (.get parts 2) |
+                  match (verify-jwt-header-alg header-b64 |EdDSA)
+                    (:err msg) (Result :err msg)
+                    (:ok _)
+                      match (base64url->buffer sig-b64)
+                        (:err msg)
+                          Result :err $ str "|invalid JWT signature encoding: " msg
+                        (:ok sig64)
+                          let
+                              signing-input $ str header-b64 |. payload-b64
+                            match
+                              ed25519-verify pubkey32 (.to-utf8-bytes signing-input) sig64
+                              (:err msg) (Result :err msg)
+                              (:ok valid?)
+                                if valid? (decode-and-check-principal payload-b64 now-ms) (Result :err "|invalid JWT EdDSA signature")
+          :schema $ quote $ Fn Buffer String Number
+            -> $ Result AuthPrincipal String
+        'verify-jwt-header-alg $ %{} 'CodeEntry
+          :doc "|Verify that JWT JOSE header explicitly declares expected-alg (defending against alg confusion)."
+          :code $ quote $ defn verify-jwt-header-alg (header-b64 expected-alg)
+            match (base64url-decode header-b64)
+              (:err msg)
+                Result :err $ str "|invalid JWT header encoding: " msg
+              (:ok hdr-text)
+                match (json:parse hdr-text)
+                  (:err msg)
+                    Result :err $ str "|invalid JWT header JSON: " msg
+                  (:ok doc)
+                    match doc
+                      (:object obj)
+                        match (.get obj |alg)
+                          (:some alg-jv)
+                            match alg-jv
+                              (:string alg)
+                                if
+                                  not $ = alg expected-alg
+                                  Result :err $ str "|JWT alg mismatch: expected " expected-alg "|, got " alg
+                                  match (.get obj |typ)
+                                    (:none) (Result :ok &unit)
+                                    (:some typ-jv)
+                                      match typ-jv
+                                        (:string typ)
+                                          if
+                                            or (= typ |JWT) (= typ |jwt)
+                                            Result :ok &unit
+                                            Result :err $ str "|unsupported JWT typ: " typ
+                                        _ $ Result :err "|invalid JWT 'typ' header"
+                              _ $ Result :err "|invalid JWT 'alg' header"
+                          (:none) (Result :err "|missing JWT 'alg' header")
+                      _ $ Result :err "|JWT header must be a JSON object"
+          :schema $ quote $ Fn String String
+            -> $ Result Unit String
+          :tags $ #{} :internal
+        'verify-jwt-hs256 $ %{} 'CodeEntry
+          :doc "|Verify an HS256 JWT in constant time and check expires-at-ms > now-ms."
+          :code $ quote $ defn verify-jwt-hs256 (secret token now-ms)
+            if
+              = (.len secret) 0
+              Result :err "|JWT HS256 secret cannot be empty"
+              match (split-jwt-parts token)
+                (:err msg) (Result :err msg)
+                (:ok parts)
+                  let
+                      header-b64 $ .unwrap-or (.get parts 0) |
+                      payload-b64 $ .unwrap-or (.get parts 1) |
+                      sig-b64 $ .unwrap-or (.get parts 2) |
+                    match (verify-jwt-header-alg header-b64 |HS256)
+                      (:err msg) (Result :err msg)
+                      (:ok _)
+                        match (base64url->buffer sig-b64)
+                          (:err msg)
+                            Result :err $ str "|invalid JWT signature encoding: " msg
+                          (:ok sig-buf)
+                            let
+                                signing-input $ str header-b64 |. payload-b64
+                              if
+                                and
+                                  = (.len sig-buf) 32
+                                  hmac-sha256-verify secret (.to-utf8-bytes signing-input) sig-buf
+                                decode-and-check-principal payload-b64 now-ms
+                                Result :err "|invalid JWT HS256 signature"
+          :schema $ quote $ Fn Buffer String Number
+            -> $ Result AuthPrincipal String
+        'verify-password $ %{} 'CodeEntry
+          :doc "|Verify a UTF-8 password against an Argon2id PHC string in constant time."
+          :code $ quote $ defn verify-password (password phc-hash)
+            argon2id-verify (.to-utf8-bytes password) phc-hash
+          :schema $ quote $ Fn String String
+            -> $ Result Bool String
+        'verify-shared-secret $ %{} 'CodeEntry
+          :doc "|Verify a cron or internal webhook shared secret in constant time, rejecting empty expected or provided secrets."
+          :code $ quote $ defn verify-shared-secret (expected-secret provided-secret)
+            if
+              or (.empty? expected-secret) (.empty? provided-secret)
+              , false $ constant-time-eq-text expected-secret provided-secret
+          :schema $ quote $ Fn String String (-> Bool)
+          :tests $ [] $ %{} 'TestEntry (:name |constant-time-and-non-empty)
+            :code $ quote $ do
+              assert= true $ calcit.web.auth/verify-shared-secret |secret-abc |secret-abc
+              assert= false $ calcit.web.auth/verify-shared-secret |secret-abc |secret-abd
+              assert= false $ calcit.web.auth/verify-shared-secret | |
+              assert= false $ calcit.web.auth/verify-shared-secret | |secret-abc
+            :tags $ #{} :crypto
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.auth $ :require
+          calcit.std.crypto.wit :refer $ argon2id-hash argon2id-verify hmac-sha256 hmac-sha256-verify constant-time-eq-text ed25519-public-key ed25519-sign ed25519-verify chacha20-poly1305-seal chacha20-poly1305-open
+          calcit.std.encoding :refer $ base64url-encode base64url-decode base64url-encode-bytes base64url-decode-bytes hex-encode-bytes hex-decode-bytes
+    'calcit.web.demo $ %{} 'FileEntry
+      :defs $ {}
+        'demo-cookie-key $ %{} 'CodeEntry
+          :doc "|Fixed 32-byte demo ChaCha20-Poly1305 cookie key."
+          :code $ quote $ defn demo-cookie-key () (.to-utf8-bytes |0123456789abcdef0123456789abcdef)
+          :schema $ quote $ Fn (-> Buffer)
+          :tags $ #{} :internal
+        'demo-cookie-name $ %{} 'CodeEntry
+          :doc "|Cookie name used as ChaCha20-Poly1305 AAD in demo service."
+          :code $ quote $ defn demo-cookie-name () |cw_session
+          :schema $ quote $ Fn (-> String)
+          :tags $ #{} :internal
+        'demo-cron-secret $ %{} 'CodeEntry
+          :doc "|Shared cron secret for /_internal/cron/tick in demo service."
+          :code $ quote $ defn demo-cron-secret () |spin-demo-cron-secret-2026
+          :schema $ quote $ Fn (-> String)
+          :tags $ #{} :internal
+        'demo-jwt-secret $ %{} 'CodeEntry (:doc "|Fixed 32-byte demo HS256 JWT signing secret.")
+          :code $ quote $ defn demo-jwt-secret () (.to-utf8-bytes |demo-hs256-jwt-secret-key-32byte)
+          :schema $ quote $ Fn (-> Buffer)
+          :tags $ #{} :internal
+        'demo-middlewares $ %{} 'CodeEntry (:doc "|Global middleware stack for calcit.web.demo.")
+          :code $ quote $ defn demo-middlewares ()
+            let
+                cors-cfg $ CorsConfig :allowed-origins ([] |https://console.calcit.org) :allowed-methods ([] |GET |POST |OPTIONS) :allowed-headers ([] |Authorization |Content-Type |X-Request-Id |X-Cron-Secret) :exposed-headers ([] |X-Request-Id |ETag) :allow-credentials true :max-age-seconds 600
+              [] (cors-middleware cors-cfg) security-headers-middleware
+          :schema $ quote $ Fn
+            -> $ List $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+            :features :io
+        'demo-password-phc $ %{} 'CodeEntry
+          :doc "|Precomputed Argon2id PHC hash for demo password 'correct-horse-battery-staple'."
+          :code $ quote $ defn demo-password-phc () |$argon2id$v=19$m=19456,t=2,p=1$ZGVtby1zYWx0LTE2Ynl0ZQ$Qk8moMnj1V5xYWYjBiP8WGbU5xzmDQD9GEdCHjSSbw8
+          :schema $ quote $ Fn (-> String)
+          :tags $ #{} :internal
+        'demo-routes $ %{} 'CodeEntry (:doc "|Assemble the demo HTTP Route table.")
+          :code $ quote $ defn demo-routes ()
+            let
+                auth-mw $ bearer-or-cookie-auth-middleware (demo-jwt-secret) (demo-cookie-key) (demo-cookie-name)
+                admin-mws $ [] auth-mw $ require-role-middleware |admin
+                cron-mw $ cron-secret-middleware |x-cron-secret $ demo-cron-secret
+                public-routes $ []
+                  Route :method (HttpMethod :get) :pattern |/health :handler handle-health
+                  Route :method (HttpMethod :post) :pattern |/auth/login :handler handle-login
+                  Route :method (HttpMethod :get) :pattern |/api/tasks :handler handle-list-tasks
+                  Route :method (HttpMethod :get) :pattern |/api/tasks/:id :handler handle-get-task
+                  Route :method (HttpMethod :get) :pattern |/static/*filepath :handler handle-static
+                user-routes $ wrap-routes ([] auth-mw)
+                  [] $ Route :method (HttpMethod :get) :pattern |/api/me :handler handle-me
+                admin-routes $ wrap-routes admin-mws $ []
+                  Route :method (HttpMethod :get) :pattern |/api/admin/stats :handler handle-admin-stats
+                cron-routes $ [] $ wrap-route cron-mw
+                  Route :method (HttpMethod :post) :pattern |/_internal/cron/tick :handler handle-cron-tick
+              .concat public-routes user-routes admin-routes cron-routes
+          :schema $ quote $ Fn
+            -> $ List Route
+            :features :io
+        'handle-admin-stats $ %{} 'CodeEntry (:doc "|GET /api/admin/stats admin-role-only endpoint.")
+          :code $ quote $ defn handle-admin-stats (ctx)
+            let
+                actor $ match (:principal ctx)
+                  (:some p) (:subject p)
+                  (:none) |unknown
+              ok-json $ JsonValue :object $ {}
+                |ok $ JsonValue :bool true
+                |scope $ JsonValue :string |admin-audit
+                |actor $ JsonValue :string actor
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-cron-tick $ %{} 'CodeEntry
+          :doc "|POST /_internal/cron/tick cron-secret protected handler."
+          :code $ quote $ defn handle-cron-tick (ctx)
+            ok-json $ JsonValue :object $ {}
+              |ok $ JsonValue :bool true
+              |job $ JsonValue :string |cron-tick
+              |request_id $ JsonValue :string $ :request-id ctx
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-get-task $ %{} 'CodeEntry
+          :doc "|GET /api/tasks/:id handler demonstrating :param extraction."
+          :code $ quote $ defn handle-get-task (ctx)
+            let
+                task-id $ .unwrap-or (route-param ctx |id) |
+              ok-json $ JsonValue :object $ {}
+                |ok $ JsonValue :bool true
+                |task_id $ JsonValue :string task-id
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-health $ %{} 'CodeEntry
+          :doc "|GET /health handler with ETag conditional 304 support."
+          :code $ quote $ defn handle-health (ctx)
+            if
+              etag-matches? (:request ctx) |health-v1
+              not-modified-response |health-v1
+              with-header
+                ok-json $ JsonValue :object $ {}
+                  |ok $ JsonValue :bool true
+                  |service $ JsonValue :string |calcit.web.demo
+                  |status $ JsonValue :string |healthy
+                , |ETag "|\"health-v1\""
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-list-tasks $ %{} 'CodeEntry
+          :doc "|GET /api/tasks handler demonstrating UTF-8 query search and pagination."
+          :code $ quote $ defn handle-list-tasks (ctx)
+            match
+              parse-page-params (:query ctx) 10 50
+              (:err msg)
+                error-response $ with-error-request-id (bad-request msg) (:request-id ctx)
+              (:ok pg)
+                let
+                    q $ .unwrap-or
+                      query-first (:query ctx) |q
+                      , |
+                  ok-json $ JsonValue :object $ {}
+                    |ok $ JsonValue :bool true
+                    |q $ JsonValue :string q
+                    |page $ JsonValue :number $ :page pg
+                    |limit $ JsonValue :number $ :limit pg
+                    |offset $ JsonValue :number $ :offset pg
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-login $ %{} 'CodeEntry
+          :doc "|POST /auth/login handler verifying Argon2id password and issuing both HS256 JWT and ChaCha20-Poly1305 session cookie."
+          :code $ quote $ defn handle-login (ctx)
+            match
+              read-json-body (:request ctx) 4096
+              (:err api-err)
+                error-response $ with-error-request-id api-err $ :request-id ctx
+              (:ok doc)
+                match doc
+                  (:object obj)
+                    match (json-string-field obj |username)
+                      (:none)
+                        error-response $ with-error-request-id (bad-request "|missing 'username'") (:request-id ctx)
+                      (:some username)
+                        match (json-string-field obj |password)
+                          (:none)
+                            error-response $ with-error-request-id (bad-request "|missing 'password'") (:request-id ctx)
+                          (:some password)
+                            let
+                                roles-opt $ cond
+                                    = username |admin
+                                    Some $ [] |user |admin
+                                  (= username |alice)
+                                    Some $ [] |user
+                                  true None
+                              match roles-opt
+                                (:none)
+                                  error-response $ with-error-request-id (unauthorized "|invalid credentials") (:request-id ctx)
+                                (:some roles)
+                                  match
+                                    verify-password password $ demo-password-phc
+                                    (:err msg)
+                                      error-response $ with-error-request-id (unauthorized msg) (:request-id ctx)
+                                    (:ok ok?)
+                                      if (not ok?)
+                                        error-response $ with-error-request-id (unauthorized "|invalid credentials") (:request-id ctx)
+                                        let
+                                            now $ floor $ unix-time-ms
+                                            principal $ AuthPrincipal :subject username :roles roles :issued-at-ms now :expires-at-ms (+ now 3600000) :session-id $ :request-id ctx
+                                          match
+                                            sign-jwt-hs256 (demo-jwt-secret) principal
+                                            (:err msg)
+                                              error-response $ with-error-request-id (bad-request msg) (:request-id ctx)
+                                            (:ok jwt)
+                                              match
+                                                seal-session (demo-cookie-key) (demo-cookie-name) principal
+                                                (:err msg)
+                                                  error-response $ with-error-request-id (bad-request msg) (:request-id ctx)
+                                                (:ok sealed-cookie)
+                                                  let
+                                                      cookie-hdr $ set-cookie-header (demo-cookie-name) sealed-cookie $ default-session-cookie-spec
+                                                      role-jvs $ .map roles $ fn (r)
+                                                        fn-type $ Fn String $ -> JsonValue
+                                                        JsonValue :string r
+                                                      body-json $ JsonValue :object $ {}
+                                                        |ok $ JsonValue :bool true
+                                                        |token $ JsonValue :string jwt
+                                                        |subject $ JsonValue :string username
+                                                        |roles $ JsonValue :array role-jvs
+                                                    with-header (ok-json body-json) (:name cookie-hdr) (:value cookie-hdr)
+                  _ $ error-response $ with-error-request-id (bad-request "|expected JSON object") (:request-id ctx)
+          :schema $ quote $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'handle-me $ %{} 'CodeEntry (:doc "|GET /api/me protected identity endpoint.")
+          :code $ quote $ defn handle-me (ctx)
+            match (:principal ctx)
+              (:none)
+                error-response $ with-error-request-id (unauthorized |unauthenticated) (:request-id ctx)
+              (:some p)
+                let
+                    role-jvs $ .map (:roles p)
+                      fn (r)
+                        fn-type $ Fn String $ -> JsonValue
+                        JsonValue :string r
+                  ok-json $ JsonValue :object $ {}
+                    |ok $ JsonValue :bool true
+                    |subject $ JsonValue :string $ :subject p
+                    |roles $ JsonValue :array role-jvs
+                    |session_id $ JsonValue :string $ :session-id p
+                    |request_id $ JsonValue :string $ :request-id ctx
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-request $ %{} 'CodeEntry
+          :doc "|WASI HTTP incoming-handler entry point for calcit.web.demo."
+          :code $ quote $ defn handle-request (req)
+            serve-http (demo-middlewares) (demo-routes) req
+          :schema $ quote $ Fn HttpRequest
+            -> $ Result HttpResponse String
+            :features :io
+        'handle-static $ %{} 'CodeEntry
+          :doc "|GET /static/*filepath handler demonstrating trailing wildcard extraction."
+          :code $ quote $ defn handle-static (ctx)
+            let
+                fp $ .unwrap-or (route-param ctx |filepath) |
+              ok-json $ JsonValue :object $ {}
+                |ok $ JsonValue :bool true
+                |filepath $ JsonValue :string fp
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'json-string-field $ %{} 'CodeEntry
+          :doc "|Extract an optional String property from a JsonValue object map."
+          :code $ quote $ defn json-string-field (obj key)
+            match (.get obj key)
+              (:some jv)
+                match jv
+                  (:string s) (Some s)
+                  _ None
+              (:none) None
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Option String
+          :tags $ #{} :internal
+        'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for http-demo entry.")
+          :code $ quote $ defn reload! () &unit
+          :schema $ quote $ Fn (-> Unit)
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.demo $ :require
+          calcit.web.http :refer $ bad-request default-session-cookie-spec error-response etag-matches? not-modified-response ok-json parse-page-params query-first read-json-body set-cookie-header unauthorized with-error-request-id with-header
+          calcit.web.auth :refer $ AuthPrincipal seal-session sign-jwt-hs256 verify-password
+          calcit.web.router :refer $ CorsConfig Route WebContext bearer-or-cookie-auth-middleware cors-middleware cron-secret-middleware require-role-middleware route-param security-headers-middleware serve-http wrap-route wrap-routes
+    'calcit.web.http $ %{} 'FileEntry
+      :defs $ {}
+        'ApiError $ %{} 'CodeEntry (:doc "|Structured HTTP API error envelope payload.")
+          :code $ quote $ defstruct ApiError (:status UInt16) (:code String) (:message String)
+            :request-id $ Option String
+          :schema $ quote StructDef
+        'CookieSpec $ %{} 'CodeEntry (:doc "|Structured HTTP Set-Cookie attributes.")
+          :code $ quote $ defstruct CookieSpec (:path String)
+            :max-age $ Option Number
+            :http-only Bool
+            :secure Bool
+            :same-site SameSite
+          :schema $ quote StructDef
+        'PageParams $ %{} 'CodeEntry
+          :doc "|Validated 1-based pagination parameters with computed 0-based offset."
+          :code $ quote $ defstruct PageParams (:page Number) (:limit Number) (:offset Number)
+          :schema $ quote StructDef
+        'SameSite $ %{} 'CodeEntry
+          :doc "|Cookie SameSite attribute policy (:lax, :strict, :none)."
+          :code $ quote $ defenum SameSite (:lax) (:strict) (:none)
+          :schema $ quote EnumDef
+        'append-scalar-utf8-bytes $ %{} 'CodeEntry
+          :doc "|Encode a Unicode scalar code point into UTF-8 bytes and append to list."
+          :code $ quote $ defn append-scalar-utf8-bytes (acc cp)
+            cond
+                < cp 128
+                .append acc cp
+              (< cp 2048)
+                .append
+                  .append acc $ + 192 $ bit-shr cp 6
+                  + 128 $ bit-and cp 63
+              (< cp 65536)
+                .append
+                  .append
+                    .append acc $ + 224 $ bit-shr cp 12
+                    + 128 $ bit-and (bit-shr cp 6) 63
+                  + 128 $ bit-and cp 63
+              true $ .append
+                .append
+                  .append
+                    .append acc $ + 240 $ bit-shr cp 18
+                    + 128 $ bit-and (bit-shr cp 12) 63
+                  + 128 $ bit-and (bit-shr cp 6) 63
+                + 128 $ bit-and cp 63
+          :schema $ quote $ Fn (List Number) Number
+            -> $ List Number
+          :tags $ #{} :internal
+        'ascii-lower $ %{} 'CodeEntry
+          :doc "|Convert ASCII uppercase letters A-Z to lowercase a-z without modifying UTF-8 characters."
+          :code $ quote $ defn ascii-lower (s)
+            ascii-lower-loop s 0 (.len s) |
+          :schema $ quote $ Fn String (-> String)
+        'ascii-lower-char $ %{} 'CodeEntry
+          :doc "|Lowercase a single ASCII character while leaving non-ASCII scalars intact."
+          :code $ quote $ defn ascii-lower-char (ch)
+            let
+                code $ .get-char-code ch
+              if
+                and (>= code 65) (<= code 90)
+                .unwrap-or
+                  .get |abcdefghijklmnopqrstuvwxyz $ - code 65
+                  , ch
+                , ch
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'ascii-lower-loop $ %{} 'CodeEntry (:doc "|Tail-recursive ASCII lowercasing loop.")
+          :code $ quote $ defn ascii-lower-loop (s idx total acc)
+            if (>= idx total) acc $ let
+                ch $ .unwrap-or (.get s idx) |
+              recur s (+ idx 1) total $ str acc $ ascii-lower-char ch
+          :schema $ quote $ Fn String Number Number String (-> String)
+          :tags $ #{} :internal
+        'bad-gateway $ %{} 'CodeEntry (:doc "|Construct a 502 bad_gateway ApiError.")
+          :code $ quote $ defn bad-gateway (message)
+            ApiError :status (assert-type 502 UInt16) :code |bad_gateway :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'bad-request $ %{} 'CodeEntry (:doc "|Construct a 400 bad_request ApiError.")
+          :code $ quote $ defn bad-request (message)
+            ApiError :status (assert-type 400 UInt16) :code |bad_request :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'clear-cookie-header $ %{} 'CodeEntry
+          :doc "|Build a Set-Cookie HttpHeader that immediately expires the named cookie (Max-Age=0)."
+          :code $ quote $ defn clear-cookie-header (name spec)
+            set-cookie-header name | $ struct-with spec $ :max-age (Some 0)
+          :schema $ quote $ Fn String CookieSpec (-> HttpHeader)
+        'created-json $ %{} 'CodeEntry (:doc "|Build a 201 Created JSON HttpResponse.")
+          :code $ quote $ defn created-json (payload)
+            json-response (assert-type 201 UInt16) payload
+          :schema $ quote $ Fn JsonValue (-> HttpResponse)
+        'default-session-cookie-spec $ %{} 'CodeEntry
+          :doc "|Return hardened default session CookieSpec (Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax)."
+          :code $ quote $ defn default-session-cookie-spec ()
+            CookieSpec :path |/ :max-age (Some 604800) :http-only true :secure true :same-site $ SameSite :lax
+          :schema $ quote $ Fn (-> CookieSpec)
+        'error-response $ %{} 'CodeEntry
+          :doc "|Render ApiError into a standard JSON error HttpResponse {'ok':false,'error':{'code':...,'message':...,'request_id':...}}."
+          :code $ quote $ defn error-response (err)
+            let
+                req-id-json $ match (:request-id err)
+                  (:some rid) (JsonValue :string rid)
+                  (:none) (JsonValue :null)
+                err-obj $ JsonValue :object $ {}
+                  |code $ JsonValue :string $ :code err
+                  |message $ JsonValue :string $ :message err
+                  |request_id req-id-json
+                envelope $ JsonValue :object $ {}
+                  |ok $ JsonValue :bool false
+                  |error err-obj
+                base $ json-response (:status err) envelope
+              match (:request-id err)
+                (:some rid) (with-header base |X-Request-Id rid)
+                (:none) base
+          :schema $ quote $ Fn ApiError (-> HttpResponse)
+        'etag-matches? $ %{} 'CodeEntry
+          :doc "|Check whether request If-None-Match matches the given ETag using RFC 9110 weak comparison."
+          :code $ quote $ defn etag-matches? (req etag)
+            let
+                target $ normalize-etag-token etag
+              if (.empty? target) false $ let
+                  inm-headers $ headers-named req |if-none-match
+                .any? inm-headers $ fn (hdr)
+                  let
+                      tokens $ .split hdr |,
+                    .any? tokens $ fn (raw-tok)
+                      let
+                          trimmed $ trim-cookie-ws raw-tok
+                        if (= trimmed |*) true $ = (normalize-etag-token trimmed) target
+          :schema $ quote $ Fn HttpRequest String (-> Bool)
+          :tests $ [] $ %{} 'TestEntry (:name |weak-and-wildcard)
+            :code $ quote $ let
+                req1 $ HttpRequest :method (HttpMethod :get) :path |/x :headers
+                  [] $ calcit.web.http/make-header |If-None-Match "|\"v0\", W/\"v1\""
+                  , :body $ HttpBody :empty
+                req2 $ HttpRequest :method (HttpMethod :get) :path |/x :headers
+                  [] $ calcit.web.http/make-header |If-None-Match |*
+                  , :body $ HttpBody :empty
+              assert= true $ calcit.web.http/etag-matches? req1 |v1
+              assert= false $ calcit.web.http/etag-matches? req1 |v2
+              assert= true $ calcit.web.http/etag-matches? req2 |v9
+            :tags $ #{} :pure
+        'find-header-loop $ %{} 'CodeEntry
+          :doc "|Internal loop locating first matching header value case-insensitively."
+          :code $ quote $ defn find-header-loop (hs idx total target-lower)
+            if (>= idx total) None $ match (.get hs idx)
+              (:some h)
+                if
+                  =
+                    ascii-lower $ :name h
+                    , target-lower
+                  Some $ :value h
+                  recur hs (+ idx 1) total target-lower
+              (:none) None
+          :schema $ quote $ Fn (List HttpHeader) Number Number String
+            -> $ Option String
+          :tags $ #{} :internal
+        'forbidden $ %{} 'CodeEntry (:doc "|Construct a 403 forbidden ApiError.")
+          :code $ quote $ defn forbidden (message)
+            ApiError :status (assert-type 403 UInt16) :code |forbidden :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'format-etag-header $ %{} 'CodeEntry
+          :doc "|Ensure ETag header value is quoted per RFC 9110."
+          :code $ quote $ defn format-etag-header (etag)
+            let
+                clean $ trim-cookie-ws $ sanitize-header-value etag
+              if
+                and
+                  or (.starts-with? clean "|\"") (.starts-with? clean "|W/\"")
+                  .ends-with? clean "|\""
+                , clean $ str "|\"" clean "|\""
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'header $ %{} 'CodeEntry
+          :doc "|Return the first header value matching name (ASCII case-insensitive) on HttpRequest."
+          :code $ quote $ defn header (req name)
+            let
+                hs $ :headers req
+              find-header-loop hs 0 (.len hs) (ascii-lower name)
+          :schema $ quote $ Fn HttpRequest String
+            -> $ Option String
+        'headers-named $ %{} 'CodeEntry
+          :doc "|Return all header values matching name (ASCII case-insensitive) on HttpRequest."
+          :code $ quote $ defn headers-named (req name)
+            let
+                target $ ascii-lower name
+                init $ []
+              foldl (:headers req) init $ fn (acc h)
+                fn-type $ Fn (List String) HttpHeader $ -> (List String)
+                if
+                  =
+                    ascii-lower $ :name h
+                    , target
+                  .append acc $ :value h
+                  , acc
+          :schema $ quote $ Fn HttpRequest String
+            -> $ List String
+        'hex-digit-val $ %{} 'CodeEntry (:doc "|Parse an ASCII hex digit character into 0..15.")
+          :code $ quote $ defn hex-digit-val (ch)
+            let
+                code $ .get-char-code ch
+              cond
+                  and (>= code 48) (<= code 57)
+                  Some $ - code 48
+                (and (>= code 97) (<= code 102))
+                  Some $ - code 87
+                (and (>= code 65) (<= code 70))
+                  Some $ - code 55
+                true None
+          :schema $ quote $ Fn String
+            -> $ Option Number
+          :tags $ #{} :internal
+        'html-response $ %{} 'CodeEntry (:doc "|Build a text/html; charset=utf-8 HttpResponse.")
+          :code $ quote $ defn html-response (status html)
+            HttpResponse :status status :headers
+              [] $ make-header |Content-Type "|text/html; charset=utf-8"
+              , :body $ HttpBody :text html
+          :schema $ quote $ Fn UInt16 String (-> HttpResponse)
+        'internal-error $ %{} 'CodeEntry (:doc "|Construct a 500 internal_error ApiError.")
+          :code $ quote $ defn internal-error (message)
+            ApiError :status (assert-type 500 UInt16) :code |internal_error :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'json-response $ %{} 'CodeEntry
+          :doc "|Build a UTF-8 JSON HttpResponse with the given UInt16 status code."
+          :code $ quote $ defn json-response (status payload)
+            HttpResponse :status status :headers
+              [] $ make-header |Content-Type "|application/json; charset=utf-8"
+              , :body $ HttpBody :text $ .to-json payload
+          :schema $ quote $ Fn UInt16 JsonValue (-> HttpResponse)
+        'make-header $ %{} 'CodeEntry
+          :doc "|Construct an HttpHeader with CR/LF stripped from name and value."
+          :code $ quote $ defn make-header (name value)
+            HttpHeader :name (sanitize-header-value name) :value $ sanitize-header-value value
+          :schema $ quote $ Fn String String (-> HttpHeader)
+        'method-not-allowed $ %{} 'CodeEntry (:doc "|Construct a 405 method_not_allowed ApiError.")
+          :code $ quote $ defn method-not-allowed (message)
+            ApiError :status (assert-type 405 UInt16) :code |method_not_allowed :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'no-content-response $ %{} 'CodeEntry (:doc "|Build an empty 204 No Content HttpResponse.")
+          :code $ quote $ defn no-content-response ()
+            HttpResponse :status (assert-type 204 UInt16) :headers ([]) :body $ HttpBody :empty
+          :schema $ quote $ Fn (-> HttpResponse)
+        'normalize-etag-token $ %{} 'CodeEntry
+          :doc "|Normalize an entity-tag for RFC 9110 weak ETag comparison."
+          :code $ quote $ defn normalize-etag-token (raw)
+            let
+                t $ trim-cookie-ws raw
+                without-weak $ cond
+                    .starts-with? t |W/
+                    .strip-prefix t |W/
+                  (.starts-with? t |w/) (.strip-prefix t |w/)
+                  true t
+                n $ .len without-weak
+              if
+                and (>= n 2) (.starts-with? without-weak "|\"") (.ends-with? without-weak "|\"")
+                .slice without-weak 1 $ Some $ - n 1
+                , without-weak
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'not-found $ %{} 'CodeEntry (:doc "|Construct a 404 not_found ApiError.")
+          :code $ quote $ defn not-found (message)
+            ApiError :status (assert-type 404 UInt16) :code |not_found :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'not-modified-response $ %{} 'CodeEntry
+          :doc "|Build a 304 Not Modified HttpResponse with ETag header and empty body."
+          :code $ quote $ defn not-modified-response (etag)
+            HttpResponse :status (assert-type 304 UInt16) :headers
+              [] $ make-header |ETag $ format-etag-header etag
+              , :body $ HttpBody :empty
+          :schema $ quote $ Fn String (-> HttpResponse)
+        'ok-json $ %{} 'CodeEntry (:doc "|Build a 200 OK JSON HttpResponse.")
+          :code $ quote $ defn ok-json (payload)
+            json-response (assert-type 200 UInt16) payload
+          :schema $ quote $ Fn JsonValue (-> HttpResponse)
+        'parse-cookies $ %{} 'CodeEntry
+          :doc "|Parse RFC 6265 Cookie request headers into Map<String, String> (first cookie match wins per RFC 6265 §5.4)."
+          :code $ quote $ defn parse-cookies (req)
+            let
+                cookie-headers $ headers-named req |cookie
+                init-map $ {}
+              foldl cookie-headers init-map $ fn (acc hdr)
+                fn-type $ Fn (Map String String) String $ -> (Map String String)
+                let
+                    parts $ .split hdr |;
+                  foldl parts acc $ fn (inner raw-part)
+                    let
+                        part $ trim-cookie-ws raw-part
+                      match (.split-once part |=)
+                        (:none) inner
+                        (:some pair)
+                          let
+                              k $ trim-cookie-ws $ .unwrap-or (.get pair 0) |
+                              raw-v $ trim-cookie-ws $ .unwrap-or (.get pair 1) |
+                              v $ if
+                                and
+                                  >= (.len raw-v) 2
+                                  .starts-with? raw-v "|\""
+                                  .ends-with? raw-v "|\""
+                                .slice raw-v 1 $ Some $ - (.len raw-v) 1
+                                , raw-v
+                            if
+                              or (.empty? k) (.contains-key? inner k)
+                              , inner $ assoc inner k v
+          :schema $ quote $ Fn HttpRequest
+            -> $ Map String String
+        'parse-digits-loop $ %{} 'CodeEntry
+          :doc "|Parse unsigned base-10 digits within IEEE-754 exact safe integer range."
+          :code $ quote $ defn parse-digits-loop (s idx total acc)
+            if (>= idx total) (Some acc)
+              let
+                  ch $ .unwrap-or (.get s idx) |
+                  code $ .get-char-code ch
+                if
+                  and (>= code 48) (<= code 57)
+                  let
+                      digit $ - code 48
+                      next-acc $ + (* acc 10) digit
+                    if (<= next-acc 9007199254740991)
+                      recur s (+ idx 1) total next-acc
+                      , None
+                  , None
+          :schema $ quote $ Fn String Number Number Number
+            -> $ Option Number
+          :tags $ #{} :internal
+        'parse-page-params $ %{} 'CodeEntry
+          :doc "|Parse and validate 1-based 'page' and 'limit' query parameters (clamping limit to max-limit and computing 0-based offset)."
+          :code $ quote $ defn parse-page-params (query default-limit max-limit)
+            if
+              or (< default-limit 1) (< max-limit 1) (> default-limit max-limit)
+              Result :err "|invalid pagination bounds: expected 1 <= default-limit <= max-limit"
+              match (query-int query |page)
+                (:err e) (Result :err e)
+                (:ok opt-page)
+                  let
+                      page $ .unwrap-or opt-page 1
+                    if (< page 1) (Result :err "|query parameter 'page' must be >= 1")
+                      match (query-int query |limit)
+                        (:err e) (Result :err e)
+                        (:ok opt-limit)
+                          let
+                              raw-limit $ .unwrap-or opt-limit default-limit
+                            if (< raw-limit 1) (Result :err "|query parameter 'limit' must be >= 1")
+                              let
+                                  limit $ if (> raw-limit max-limit) max-limit raw-limit
+                                  offset $ * (- page 1) limit
+                                Result :ok $ PageParams :page page :limit limit :offset offset
+          :schema $ quote $ Fn
+            Map String $ List String
+            , Number Number
+              -> $ Result PageParams String
+          :tests $ [] $ %{} 'TestEntry (:name |pagination-bounds)
+            :code $ quote $ match (calcit.web.http/parse-query |page=3&limit=250)
+              (:err e) (raise e)
+              (:ok q)
+                do $ assert=
+                  Result :ok $ calcit.web.http/PageParams :page 3 :limit 100 :offset 200
+                  calcit.web.http/parse-page-params q 20 100
+            :tags $ #{} :pure
+        'parse-query $ %{} 'CodeEntry
+          :doc "|Parse URL query string into Map<String, List<String>>, preserving repeated keys in order."
+          :code $ quote $ defn parse-query (raw-query)
+            let
+                cleaned $ if (.starts-with? raw-query |?) (.strip-prefix raw-query |?) raw-query
+              if (.empty? cleaned)
+                Result :ok $ {}
+                let
+                    segs $ .split cleaned |&
+                  parse-query-segments-loop segs 0 (.len segs) ({})
+          :schema $ quote $ Fn String
+            -> $ Result
+              Map String $ List String
+              , String
+        'parse-query-segments-loop $ %{} 'CodeEntry
+          :doc "|Internal loop parsing '&'-delimited query segments."
+          :code $ quote $ defn parse-query-segments-loop (segs idx total acc)
+            if (>= idx total) (Result :ok acc)
+              let
+                  seg $ .unwrap-or (.get segs idx) |
+                if (.empty? seg)
+                  recur segs (+ idx 1) total acc
+                  let
+                      raw-pair $ match (.split-once seg |=)
+                        (:some p) p
+                        (:none) ([] seg |)
+                      raw-k $ .unwrap-or (.get raw-pair 0) |
+                      raw-v $ .unwrap-or (.get raw-pair 1) |
+                    match (percent-decode-utf8 raw-k)
+                      (:err e) (Result :err e)
+                      (:ok k)
+                        match (percent-decode-utf8 raw-v)
+                          (:err e) (Result :err e)
+                          (:ok v)
+                            let
+                                prev $ .unwrap-or (.get acc k) ([])
+                                next-acc $ assoc acc k $ .append prev v
+                              recur segs (+ idx 1) total next-acc
+          :schema $ quote $ Fn (List String) Number Number
+            Map String $ List String
+            -> $ Result
+              Map String $ List String
+              , String
+          :tags $ #{} :internal
+        'parse-strict-int $ %{} 'CodeEntry
+          :doc "|Parse a base-10 signed integer strictly without trailing garbage or floats."
+          :code $ quote $ defn parse-strict-int (raw)
+            let
+                s $ .trim raw "| "
+                n $ .len s
+              if (= n 0) (Result :err "|expected integer, got empty string")
+                let
+                    first-ch $ .unwrap-or (.get s 0) |
+                    neg? $ = first-ch |-
+                    pos? $ = first-ch |+
+                    start $ if (or neg? pos?) 1 0
+                  if (>= start n)
+                    Result :err $ str "|invalid integer: " raw
+                    match (parse-digits-loop s start n 0)
+                      (:some mag)
+                        Result :ok $ if neg?
+                          if (= mag 0) 0 $ - 0 mag
+                          , mag
+                      (:none)
+                        Result :err $ str "|invalid integer: " raw
+          :schema $ quote $ Fn String
+            -> $ Result Number String
+          :tags $ #{} :internal
+        'payload-too-large $ %{} 'CodeEntry (:doc "|Construct a 413 payload_too_large ApiError.")
+          :code $ quote $ defn payload-too-large (message)
+            ApiError :status (assert-type 413 UInt16) :code |payload_too_large :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'percent-decode-loop $ %{} 'CodeEntry
+          :doc "|Internal loop decoding application/x-www-form-urlencoded + and %XX UTF-8 sequences."
+          :code $ quote $ defn percent-decode-loop (s idx total acc)
+            if (>= idx total) (utf8-bytes->string acc)
+              let
+                  ch $ .unwrap-or (.get s idx) |
+                cond
+                    = ch |+
+                    recur s (+ idx 1) total $ .append acc 32
+                  (= ch |%)
+                    if
+                      >= (+ idx 2) total
+                      Result :err "|percent-decode-utf8: truncated %XX escape"
+                      let
+                          c1 $ .unwrap-or
+                            .get s $ + idx 1
+                            , |
+                          c2 $ .unwrap-or
+                            .get s $ + idx 2
+                            , |
+                        match (hex-digit-val c1)
+                          (:some hi)
+                            match (hex-digit-val c2)
+                              (:some lo)
+                                recur s (+ idx 3) total $ .append acc $ + (* hi 16) lo
+                              (:none) (Result :err "|percent-decode-utf8: invalid hex digit")
+                          (:none) (Result :err "|percent-decode-utf8: invalid hex digit")
+                  true $ recur s (+ idx 1) total $ append-scalar-utf8-bytes acc (.get-char-code ch)
+          :schema $ quote $ Fn String Number Number (List Number)
+            -> $ Result String String
+          :tags $ #{} :internal
+        'percent-decode-utf8 $ %{} 'CodeEntry
+          :doc "|Decode query/form percent-encoded UTF-8 string (translating '+' to space and validating multi-byte %XX UTF-8)."
+          :code $ quote $ defn percent-decode-utf8 (s)
+            percent-decode-loop s 0 (.len s) ([])
+          :schema $ quote $ Fn String
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |utf8-and-plus)
+            :code $ quote $ do
+              assert= (Result :ok "|你好 world!") (calcit.web.http/percent-decode-utf8 |%E4%BD%A0%E5%A5%BD+world%21)
+              assert= true $ .err? $ calcit.web.http/percent-decode-utf8 |%FF%FE
+              assert= true $ .err? $ calcit.web.http/percent-decode-utf8 |%2
+            :tags $ #{} :pure
+        'query-first $ %{} 'CodeEntry
+          :doc "|Return the first value for key in parsed query parameters, if present."
+          :code $ quote $ defn query-first (query key)
+            .and-then (.get query key)
+              fn (vals)
+                fn-type $ Fn (List String)
+                  -> $ Option String
+                .first vals
+          :schema $ quote $ Fn
+            Map String $ List String
+            , String
+              -> $ Option String
+        'query-int $ %{} 'CodeEntry
+          :doc "|Read an optional strict integer query parameter."
+          :code $ quote $ defn query-int (query key)
+            match (query-first query key)
+              (:none) (Result :ok None)
+              (:some raw)
+                match (parse-strict-int raw)
+                  (:ok n)
+                    Result :ok $ Some n
+                  (:err msg)
+                    Result :err $ str "|query parameter '" key "|': " msg
+          :schema $ quote $ Fn
+            Map String $ List String
+            , String
+              -> $ Result (Option Number) String
+        'read-body-text $ %{} 'CodeEntry
+          :doc "|Decode HttpRequest body as UTF-8 text after enforcing max-bytes (413 on overflow, 400 on invalid UTF-8)."
+          :code $ quote $ defn read-body-text (req max-bytes)
+            if (< max-bytes 0)
+              Result :err $ payload-too-large "|request body exceeds max-bytes limit"
+              match (:body req)
+                (:empty) (Result :ok |)
+                (:text s)
+                  if
+                    > (.utf8-byte-count s) max-bytes
+                    Result :err $ payload-too-large $ str "|request body exceeds " max-bytes "| bytes"
+                    Result :ok s
+                (:bytes buf)
+                  if
+                    > (.len buf) max-bytes
+                    Result :err $ payload-too-large $ str "|request body exceeds " max-bytes "| bytes"
+                    match (.to-utf8 buf)
+                      (:ok s) (Result :ok s)
+                      (:err msg)
+                        Result :err $ bad-request $ str "|invalid UTF-8 request body: " msg
+          :schema $ quote $ Fn HttpRequest Number
+            -> $ Result String ApiError
+        'read-json-body $ %{} 'CodeEntry
+          :doc "|Read and parse JSON HttpRequest body after enforcing max-bytes (413 on overflow, 400 on empty/malformed JSON)."
+          :code $ quote $ defn read-json-body (req max-bytes)
+            match (read-body-text req max-bytes)
+              (:err api-err) (Result :err api-err)
+              (:ok text)
+                if (.blank? text)
+                  Result :err $ bad-request "|request JSON body cannot be empty"
+                  match (json:parse text)
+                    (:ok doc) (Result :ok doc)
+                    (:err msg)
+                      Result :err $ bad-request $ str "|invalid JSON body: " msg
+          :schema $ quote $ Fn HttpRequest Number
+            -> $ Result JsonValue ApiError
+        'same-site-label $ %{} 'CodeEntry (:doc "|Format SameSite enum variant for Set-Cookie.")
+          :code $ quote $ defn same-site-label (ss)
+            match ss
+              (:lax) |Lax
+              (:strict) |Strict
+              (:none) |None
+          :schema $ quote $ Fn SameSite (-> String)
+          :tags $ #{} :internal
+        'sanitize-cookie-part $ %{} 'CodeEntry (:doc "|Strip CR, LF, and ';' from cookie components.")
+          :code $ quote $ defn sanitize-cookie-part (s)
+            .replace (sanitize-header-value s) |; |
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'sanitize-header-value $ %{} 'CodeEntry
+          :doc "|Strip CR and LF from header names and values to prevent HTTP response splitting."
+          :code $ quote $ defn sanitize-header-value (s)
+            .replace (.replace s "|" |) "|\n" |
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'set-cookie-header $ %{} 'CodeEntry
+          :doc "|Build a Set-Cookie HttpHeader from cookie name, value, and CookieSpec."
+          :code $ quote $ defn set-cookie-header (name value spec)
+            let
+                clean-name $ sanitize-cookie-part name
+                clean-val $ sanitize-cookie-part value
+                raw-path $ sanitize-cookie-part $ :path spec
+                clean-path $ if (.empty? raw-path) |/ raw-path
+                base $ str clean-name |= clean-val "|; Path=" clean-path
+                with-age $ match (:max-age spec)
+                  (:some secs)
+                    let
+                        clamped $ if (< secs 0) 0 $ floor secs
+                      str base "|; Max-Age=" clamped
+                  (:none) base
+                with-ho $ if (:http-only spec) (str with-age "|; HttpOnly") with-age
+                with-sec $ if (:secure spec) (str with-ho "|; Secure") with-ho
+                full $ str with-sec "|; SameSite=" $ same-site-label (:same-site spec)
+              make-header |Set-Cookie full
+          :schema $ quote $ Fn String String CookieSpec (-> HttpHeader)
+          :tests $ [] $ %{} 'TestEntry (:name |cookie-formatting)
+            :code $ quote $ let
+                spec $ calcit.web.http/default-session-cookie-spec
+                hdr $ calcit.web.http/set-cookie-header |cw_sid |tok123 spec
+                clr $ calcit.web.http/clear-cookie-header |cw_sid spec
+              assert= |Set-Cookie $ :name hdr
+              assert= "|cw_sid=tok123; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax" $ :value hdr
+              assert= "|cw_sid=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax" $ :value clr
+            :tags $ #{} :pure
+        'split-raw-path $ %{} 'CodeEntry
+          :doc "|Split a raw request target into (Tuple clean-path raw-query), stripping any fragment and normalizing empty path to '/'."
+          :code $ quote $ defn split-raw-path (raw)
+            let
+                without-frag $ match (.split-once raw |#)
+                  (:some pair)
+                    .unwrap-or (.get pair 0) raw
+                  (:none) raw
+              match (.split-once without-frag |?)
+                (:some pair)
+                  let
+                      p $ .unwrap-or (.get pair 0) |
+                      q $ .unwrap-or (.get pair 1) |
+                    []
+                      if (.empty? p) |/ p
+                      , q
+                (:none)
+                  []
+                    if (.empty? without-frag) |/ without-frag
+                    , |
+          :schema $ quote $ Fn String
+            -> $ Tuple String String
+        'text-response $ %{} 'CodeEntry (:doc "|Build a text/plain; charset=utf-8 HttpResponse.")
+          :code $ quote $ defn text-response (status text)
+            HttpResponse :status status :headers
+              [] $ make-header |Content-Type "|text/plain; charset=utf-8"
+              , :body $ HttpBody :text text
+          :schema $ quote $ Fn UInt16 String (-> HttpResponse)
+        'trim-cookie-ws $ %{} 'CodeEntry
+          :doc "|Trim optional ASCII spaces and tabs around a Cookie token."
+          :code $ quote $ defn trim-cookie-ws (s)
+            .trim (.trim s "| ") "|\t"
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'unauthorized $ %{} 'CodeEntry (:doc "|Construct a 401 unauthorized ApiError.")
+          :code $ quote $ defn unauthorized (message)
+            ApiError :status (assert-type 401 UInt16) :code |unauthorized :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'unprocessable $ %{} 'CodeEntry (:doc "|Construct a 422 unprocessable_entity ApiError.")
+          :code $ quote $ defn unprocessable (message)
+            ApiError :status (assert-type 422 UInt16) :code |unprocessable_entity :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+        'with-error-request-id $ %{} 'CodeEntry (:doc "|Attach a request-id onto an ApiError.")
+          :code $ quote $ defn with-error-request-id (err request-id)
+            struct-with err $ :request-id $ Some request-id
+          :schema $ quote $ Fn ApiError String (-> ApiError)
+        'with-header $ %{} 'CodeEntry
+          :doc "|Attach or replace a header on HttpResponse (multi-valued Set-Cookie headers are preserved and appended)."
+          :code $ quote $ defn with-header (resp name value)
+            let
+                h $ make-header name value
+                target $ ascii-lower $ :name h
+                next-headers $ if (= target |set-cookie)
+                  .append (:headers resp) h
+                  let
+                      kept $ .filter (:headers resp)
+                        fn (existing)
+                          not $ =
+                            ascii-lower $ :name existing
+                            , target
+                    .append kept h
+              struct-with resp $ :headers next-headers
+          :schema $ quote $ Fn HttpResponse String String (-> HttpResponse)
+        'with-headers $ %{} 'CodeEntry
+          :doc "|Attach a list of HttpHeader entries onto HttpResponse."
+          :code $ quote $ defn with-headers (resp extra-headers)
+            foldl extra-headers resp $ fn (acc h)
+              with-header acc (:name h) (:value h)
+          :schema $ quote $ Fn HttpResponse (List HttpHeader) (-> HttpResponse)
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.http $ :require
+          calcit.std.encoding :refer $ utf8-bytes->string
+    'calcit.web.router $ %{} 'FileEntry
+      :defs $ {}
+        'CorsConfig $ %{} 'CodeEntry
+          :doc "|Configuration for cors-middleware preflight and response headers."
+          :code $ quote $ defstruct CorsConfig
+            :allowed-origins $ List String
+            :allowed-methods $ List String
+            :allowed-headers $ List String
+            :exposed-headers $ List String
+            :allow-credentials Bool
+            :max-age-seconds Number
+          :schema $ quote StructDef
+        'Route $ %{} 'CodeEntry
+          :doc "|Typed HTTP route binding an HttpMethod and segment pattern to a WebContext handler."
+          :code $ quote $ defstruct Route (:method HttpMethod) (:pattern String)
+            :handler $ Fn WebContext (-> HttpResponse) (:features :io)
+          :schema $ quote StructDef
+        'RouteMatch $ %{} 'CodeEntry
+          :doc "|Matched Route paired with its captured path parameters."
+          :code $ quote $ defstruct RouteMatch (:route Route)
+            :params $ Map String String
+          :schema $ quote StructDef
+          :tags $ #{} :internal
+        'WebContext $ %{} 'CodeEntry
+          :doc "|Per-request routing, query, parameter, trace, and authentication context."
+          :code $ quote $ defstruct WebContext (:request HttpRequest) (:method HttpMethod) (:path String) (:raw-query String)
+            :query $ Map String $ List String
+            :params $ Map String String
+            :request-id String
+            :principal $ Option AuthPrincipal
+          :schema $ quote StructDef
+        'apply-middlewares $ %{} 'CodeEntry
+          :doc "|Compose a list of middlewares around a base WebContext handler (outermost middleware first)."
+          :code $ quote $ defn apply-middlewares (middlewares base-handler)
+            foldl (.reverse middlewares) base-handler $ fn (next mw)
+              fn (ctx)
+                fn-type $ Fn WebContext (-> HttpResponse) (:features :io)
+                mw ctx next
+          :schema $ quote $ Fn
+            List $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+            Fn WebContext (-> HttpResponse) (:features :io)
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+        'attach-cors-base-headers $ %{} 'CodeEntry
+          :doc "|Attach Access-Control-Allow-Origin, Vary: Origin, credentials, and exposed headers."
+          :code $ quote $ defn attach-cors-base-headers (resp cfg allow-origin)
+            let
+                r1 $ with-header resp |Access-Control-Allow-Origin allow-origin
+                r2 $ with-header r1 |Vary |Origin
+                r3 $ if (:allow-credentials cfg) (with-header r2 |Access-Control-Allow-Credentials |true) r2
+              if
+                .empty? $ :exposed-headers cfg
+                , r3 $ with-header r3 |Access-Control-Expose-Headers $ join-strings (:exposed-headers cfg) "|, "
+          :schema $ quote $ Fn HttpResponse CorsConfig String (-> HttpResponse)
+          :tags $ #{} :internal
+        'bearer-jwt-hs256-middleware $ %{} 'CodeEntry
+          :doc "|Middleware verifying Authorization: Bearer <HS256-JWT> against unix-time-ms and populating :principal."
+          :code $ quote $ defn bearer-jwt-hs256-middleware (secret)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              match
+                extract-bearer-token $ :request ctx
+                (:none) (unauthorized-bearer-response ctx "|missing Authorization Bearer token")
+                (:some jwt)
+                  match
+                    verify-jwt-hs256 secret jwt $ unix-time-ms
+                    (:ok principal)
+                      next $ struct-with ctx $ :principal (Some principal)
+                    (:err msg) (unauthorized-bearer-response ctx msg)
+          :schema $ quote $ Fn Buffer
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'bearer-or-cookie-auth-middleware $ %{} 'CodeEntry
+          :doc "|Middleware authenticating either Authorization: Bearer <HS256-JWT> or an encrypted ChaCha20-Poly1305 session cookie."
+          :code $ quote $ defn bearer-or-cookie-auth-middleware (jwt-secret cookie-key32 cookie-name)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              match
+                extract-bearer-token $ :request ctx
+                (:some jwt)
+                  match
+                    verify-jwt-hs256 jwt-secret jwt $ unix-time-ms
+                    (:ok principal)
+                      next $ struct-with ctx $ :principal (Some principal)
+                    (:err msg) (unauthorized-bearer-response ctx msg)
+                (:none)
+                  let
+                      cookies $ parse-cookies $ :request ctx
+                    match (.get cookies cookie-name)
+                      (:none) (unauthorized-bearer-response ctx "|authentication required")
+                      (:some sess-tok)
+                        match
+                          open-session cookie-key32 cookie-name sess-tok $ unix-time-ms
+                          (:ok principal)
+                            next $ struct-with ctx $ :principal (Some principal)
+                          (:err msg)
+                            error-response $ with-error-request-id (unauthorized msg) (:request-id ctx)
+          :schema $ quote $ Fn Buffer Buffer String
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'collect-allowed-methods $ %{} 'CodeEntry
+          :doc "|Collect deduplicated uppercase HTTP methods registered for a matching path."
+          :code $ quote $ defn collect-allowed-methods (routes path)
+            let
+                init $ []
+              foldl routes init $ fn (acc route)
+                fn-type $ Fn (List String) Route $ -> (List String)
+                match
+                  match-route-pattern (:pattern route) path
+                  (:none) acc
+                  (:some _)
+                    let
+                        verb $ method->string $ :method route
+                      if (.includes? acc verb) acc $ .append acc verb
+          :schema $ quote $ Fn (List Route) String
+            -> $ List String
+          :tags $ #{} :internal
+        'cookie-session-middleware $ %{} 'CodeEntry
+          :doc "|Middleware decrypting ChaCha20-Poly1305 session cookie (falling back to Bearer token if cookie absent) and populating :principal."
+          :code $ quote $ defn cookie-session-middleware (key32 cookie-name)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              let
+                  cookies $ parse-cookies $ :request ctx
+                  candidate $ match (.get cookies cookie-name)
+                    (:some cval) (Some cval)
+                    (:none)
+                      extract-bearer-token $ :request ctx
+                match candidate
+                  (:none)
+                    error-response $ with-error-request-id (unauthorized "|missing session cookie") (:request-id ctx)
+                  (:some tok)
+                    match
+                      open-session key32 cookie-name tok $ unix-time-ms
+                      (:ok principal)
+                        next $ struct-with ctx $ :principal (Some principal)
+                      (:err msg)
+                        error-response $ with-error-request-id (unauthorized msg) (:request-id ctx)
+          :schema $ quote $ Fn Buffer String
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'cors-middleware $ %{} 'CodeEntry
+          :doc "|Middleware handling CORS 204 OPTIONS preflight and attaching Access-Control-Allow-Origin, Vary: Origin, and credentials headers."
+          :code $ quote $ defn cors-middleware (cfg)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              let
+                  is-options? $ = (:method ctx) (HttpMethod :options)
+                  opt-allow $ resolve-cors-origin cfg (:request ctx) is-options?
+                if is-options?
+                  match opt-allow
+                    (:none) (next ctx)
+                    (:some allow-origin)
+                      let
+                          base $ attach-cors-base-headers (no-content-response) cfg allow-origin
+                          with-methods $ if
+                            .empty? $ :allowed-methods cfg
+                            , base $ with-header base |Access-Control-Allow-Methods
+                              join-strings (:allowed-methods cfg) "|, "
+                          with-hdrs $ if
+                            .empty? $ :allowed-headers cfg
+                            , with-methods $ with-header with-methods |Access-Control-Allow-Headers
+                              join-strings (:allowed-headers cfg) "|, "
+                        if
+                          > (:max-age-seconds cfg) 0
+                          with-header with-hdrs |Access-Control-Max-Age $ str $ floor (:max-age-seconds cfg)
+                          , with-hdrs
+                  let
+                      resp $ next ctx
+                    match opt-allow
+                      (:none) resp
+                      (:some allow-origin) (attach-cors-base-headers resp cfg allow-origin)
+          :schema $ quote $ Fn CorsConfig
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'cron-secret-middleware $ %{} 'CodeEntry
+          :doc "|Middleware verifying a shared cron/webhook secret header in constant time (returns 401 on missing or mismatch)."
+          :code $ quote $ defn cron-secret-middleware (header-name expected-secret)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              match
+                header (:request ctx) header-name
+                (:none)
+                  error-response $ with-error-request-id (unauthorized "|missing cron secret header") (:request-id ctx)
+                (:some provided)
+                  if (verify-shared-secret expected-secret provided) (next ctx)
+                    error-response $ with-error-request-id (unauthorized "|invalid cron secret") (:request-id ctx)
+          :schema $ quote $ Fn String String
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'decode-segments-loop $ %{} 'CodeEntry
+          :doc "|RFC 3986 percent-decode a list of path segments."
+          :code $ quote $ defn decode-segments-loop (segs idx total acc)
+            if (>= idx total) (Some acc)
+              let
+                  raw $ .unwrap-or (.get segs idx) |
+                match (url-decode raw)
+                  (:ok decoded)
+                    recur segs (+ idx 1) total $ .append acc decoded
+                  (:err _) None
+          :schema $ quote $ Fn (List String) Number Number (List String)
+            -> $ Option $ List String
+          :tags $ #{} :internal
+        'default-cors-config $ %{} 'CodeEntry
+          :doc "|Construct a standard CorsConfig for an explicit list of allowed origins (or ['*'])."
+          :code $ quote $ defn default-cors-config (allowed-origins)
+            CorsConfig :allowed-origins allowed-origins :allowed-methods ([] |GET |POST |PUT |PATCH |DELETE |OPTIONS) :allowed-headers ([] |Authorization |Content-Type |X-Request-Id) :exposed-headers ([] |X-Request-Id |ETag) :allow-credentials false :max-age-seconds 86400
+          :schema $ quote $ Fn (List String) (-> CorsConfig)
+        'emit-access-log! $ %{} 'CodeEntry
+          :doc "|Emit a single-line structured JSON HTTP access log to stderr."
+          :code $ quote $ defn emit-access-log! (request-id method path status latency-ms)
+            let
+                clamped-ms $ if (< latency-ms 0) 0 latency-ms
+                log-doc $ JsonValue :object $ {}
+                  |level $ JsonValue :string |info
+                  |msg $ JsonValue :string |http_access
+                  |request_id $ JsonValue :string request-id
+                  |method $ JsonValue :string $ method->string method
+                  |path $ JsonValue :string path
+                  |status $ JsonValue :number status
+                  |latency_ms $ JsonValue :number clamped-ms
+              eprintln $ .to-json log-doc
+          :schema $ quote $ Fn String HttpMethod String Number Number (-> Unit) (:features :io)
+          :tags $ #{} :internal
+        'extract-bearer-token $ %{} 'CodeEntry
+          :doc "|Extract Bearer token from Authorization request header (case-insensitive scheme)."
+          :code $ quote $ defn extract-bearer-token (req)
+            match (header req |authorization)
+              (:none) None
+              (:some raw)
+                let
+                    trimmed $ .trim raw "| "
+                  if
+                    .starts-with? (ascii-lower trimmed) "|bearer "
+                    let
+                        tok $ .trim (.slice trimmed 7 None) "| "
+                      if (.empty? tok) None $ Some tok
+                    , None
+          :schema $ quote $ Fn HttpRequest
+            -> $ Option String
+        'find-matching-route-loop $ %{} 'CodeEntry
+          :doc "|Locate the first Route matching both HttpMethod and path pattern."
+          :code $ quote $ defn find-matching-route-loop (routes idx total method path)
+            if (>= idx total) None $ match (.get routes idx)
+              (:none) None
+              (:some route)
+                if
+                  = (:method route) method
+                  match
+                    match-route-pattern (:pattern route) path
+                    (:some params)
+                      Some $ RouteMatch :route route :params params
+                    (:none)
+                      recur routes (+ idx 1) total method path
+                  recur routes (+ idx 1) total method path
+          :schema $ quote $ Fn (List Route) Number Number HttpMethod String
+            -> $ Option RouteMatch
+          :tags $ #{} :internal
+        'join-strings $ %{} 'CodeEntry (:doc "|Join a List<String> using sep.")
+          :code $ quote $ defn join-strings (xs sep)
+            join-strings-loop xs sep 0 (.len xs) |
+          :schema $ quote $ Fn (List String) String (-> String)
+          :tags $ #{} :internal
+        'join-strings-loop $ %{} 'CodeEntry
+          :doc "|Internal loop joining List<String> with separator."
+          :code $ quote $ defn join-strings-loop (xs sep idx total acc)
+            if (>= idx total) acc $ let
+                item $ .unwrap-or (.get xs idx) |
+                next-acc $ if (= idx 0) item $ str acc sep item
+              recur xs sep (+ idx 1) total next-acc
+          :schema $ quote $ Fn (List String) String Number Number String (-> String)
+          :tags $ #{} :internal
+        'match-route-pattern $ %{} 'CodeEntry
+          :doc "|Match a route pattern against a request path, returning captured route parameters on match."
+          :code $ quote $ defn match-route-pattern (pattern path)
+            match-segments-loop (split-path-segments pattern) (split-path-segments path) 0 $ {}
+          :schema $ quote $ Fn String String
+            -> $ Option $ Map String String
+          :tests $ [] $ %{} 'TestEntry (:name |params-and-wildcards)
+            :code $ quote $ do
+              assert=
+                Some $ {} $ |id "|task 42"
+                calcit.web.router/match-route-pattern |/api/tasks/:id |/api/tasks/task%2042
+              assert=
+                Some $ {} $ |filepath |assets/css/app.css
+                calcit.web.router/match-route-pattern |/static/*filepath |/static/assets/css/app.css
+              assert= None $ calcit.web.router/match-route-pattern |/static/*filepath |/static
+            :tags $ #{} :pure
+        'match-segments-loop $ %{} 'CodeEntry
+          :doc "|Match pattern segments against request path segments supporting exact, :param, and trailing *wildcard."
+          :code $ quote $ defn match-segments-loop (pat-segs req-segs idx params)
+            let
+                plen $ .len pat-segs
+                rlen $ .len req-segs
+              if (>= idx plen)
+                if (= idx rlen) (Some params) None
+                let
+                    pseg $ .unwrap-or (.get pat-segs idx) |
+                  if (.starts-with? pseg |*)
+                    if
+                      and
+                        = (+ idx 1) plen
+                        < idx rlen
+                      let
+                          raw-name $ .strip-prefix pseg |*
+                          wname $ if (.empty? raw-name) |wildcard raw-name
+                          tail-segs $ .slice req-segs idx None
+                        match
+                          decode-segments-loop tail-segs 0 (.len tail-segs) ([])
+                          (:some decoded-tail)
+                            Some $ assoc params wname $ join-strings decoded-tail |/
+                          (:none) None
+                      , None
+                    if (>= idx rlen) None $ let
+                        rseg $ .unwrap-or (.get req-segs idx) |
+                      if (.starts-with? pseg |:)
+                        let
+                            pname $ .strip-prefix pseg |:
+                          if (.empty? pname) None $ match (url-decode rseg)
+                            (:ok decoded)
+                              recur pat-segs req-segs (+ idx 1) (assoc params pname decoded)
+                            (:err _) None
+                        if (= pseg rseg)
+                          recur pat-segs req-segs (+ idx 1) params
+                          , None
+          :schema $ quote $ Fn (List String) (List String) Number (Map String String)
+            -> $ Option $ Map String String
+          :tags $ #{} :internal
+        'method->string $ %{} 'CodeEntry
+          :doc "|Format an HttpMethod as its canonical uppercase HTTP verb."
+          :code $ quote $ defn method->string (m)
+            match m
+              (:get) |GET
+              (:head) |HEAD
+              (:post) |POST
+              (:put) |PUT
+              (:delete) |DELETE
+              (:connect) |CONNECT
+              (:options) |OPTIONS
+              (:trace) |TRACE
+              (:patch) |PATCH
+              (:other s) s
+          :schema $ quote $ Fn HttpMethod (-> String)
+        'require-role-middleware $ %{} 'CodeEntry
+          :doc "|Middleware requiring :principal to possess role (returns 401 when unauthenticated, 403 when missing role)."
+          :code $ quote $ defn require-role-middleware (role)
+            fn (ctx next)
+              fn-type $ Fn WebContext
+                Fn WebContext (-> HttpResponse) (:features :io)
+                -> HttpResponse
+                :features :io
+              match (:principal ctx)
+                (:none) (unauthorized-bearer-response ctx "|authentication required")
+                (:some principal)
+                  if
+                    .includes? (:roles principal) role
+                    next ctx
+                    error-response $ with-error-request-id
+                      forbidden $ str "|missing required role: " role
+                      :request-id ctx
+          :schema $ quote $ Fn String
+            -> $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+        'resolve-cors-origin $ %{} 'CodeEntry
+          :doc "|Resolve the Access-Control-Allow-Origin value when the incoming Origin is permitted."
+          :code $ quote $ defn resolve-cors-origin (cfg req is-options?)
+            let
+                wildcard? $ .includes? (:allowed-origins cfg) |*
+              match (header req |origin)
+                (:some req-origin)
+                  if (.empty? req-origin) None $ if wildcard?
+                    if (:allow-credentials cfg) (Some req-origin) (Some |*)
+                    if
+                      .includes? (:allowed-origins cfg) req-origin
+                      Some req-origin
+                      , None
+                (:none)
+                  if
+                    and is-options? wildcard? $ not $ :allow-credentials cfg
+                    Some |*
+                    , None
+          :schema $ quote $ Fn CorsConfig HttpRequest Bool
+            -> $ Option String
+          :tags $ #{} :internal
+        'resolve-request-id! $ %{} 'CodeEntry
+          :doc "|Propagate a validated X-Request-Id header or generate 16 random bytes (32 hex chars)."
+          :code $ quote $ defn resolve-request-id! (req)
+            match (header req |x-request-id)
+              (:some incoming)
+                let
+                    trimmed $ .trim incoming "| "
+                  if (valid-request-id? trimmed) trimmed $ match (&secure-random-bytes Result 16 "|secure-random-bytes failed")
+                    (:ok buf) (buffer->hex buf)
+                    (:err _) |req-fallback-0000000000000000
+              (:none)
+                match (&secure-random-bytes Result 16 "|secure-random-bytes failed")
+                  (:ok buf) (buffer->hex buf)
+                  (:err _) |req-fallback-0000000000000000
+          :schema $ quote $ Fn HttpRequest (-> String) (:features :io)
+          :tags $ #{} :internal
+        'route-param $ %{} 'CodeEntry
+          :doc "|Look up a captured ':param' or '*wildcard' path segment on WebContext."
+          :code $ quote $ defn route-param (ctx name)
+            .get (:params ctx) name
+          :schema $ quote $ Fn WebContext String
+            -> $ Option String
+        'router-handler $ %{} 'CodeEntry
+          :doc "|Build a WebContext handler dispatching List<Route> with automatic 405 Allow and 404 JSON error responses."
+          :code $ quote $ defn router-handler (routes)
+            fn (ctx)
+              fn-type $ Fn WebContext (-> HttpResponse) (:features :io)
+              match
+                find-matching-route-loop routes 0 (.len routes) (:method ctx) (:path ctx)
+                (:some matched)
+                    :handler $ :route matched
+                    struct-with ctx $ :params $ :params matched
+                (:none)
+                  let
+                      allowed $ collect-allowed-methods routes $ :path ctx
+                    if (.empty? allowed)
+                      error-response $ with-error-request-id
+                        not-found $ str "|route not found: " $ :path ctx
+                        :request-id ctx
+                      let
+                          err $ with-error-request-id
+                            method-not-allowed $ str "|method "
+                              method->string $ :method ctx
+                              , "| not allowed for " $ :path ctx
+                            :request-id ctx
+                        with-header (error-response err) |Allow $ join-strings allowed "|, "
+          :schema $ quote $ Fn (List Route)
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+        'safe-request-id-char? $ %{} 'CodeEntry
+          :doc "|Check whether a character is safe in X-Request-Id ([A-Za-z0-9._:-])."
+          :code $ quote $ defn safe-request-id-char? (ch)
+            let
+                c $ .get-char-code ch
+              or
+                and (>= c 48) (<= c 57)
+                and (>= c 65) (<= c 90)
+                and (>= c 97) (<= c 122)
+                = c 45
+                = c 95
+                = c 46
+                = c 58
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'safe-request-id-loop $ %{} 'CodeEntry
+          :doc "|Validate all characters in an incoming X-Request-Id."
+          :code $ quote $ defn safe-request-id-loop (s idx total)
+            if (>= idx total) true $ let
+                ch $ .unwrap-or (.get s idx) |
+              if (safe-request-id-char? ch)
+                recur s (+ idx 1) total
+                , false
+          :schema $ quote $ Fn String Number Number (-> Bool)
+          :tags $ #{} :internal
+        'security-headers-middleware $ %{} 'CodeEntry
+          :doc "|Middleware attaching X-Content-Type-Options: nosniff and X-Frame-Options: DENY."
+          :code $ quote $ defn security-headers-middleware (ctx next)
+            let
+                resp $ next ctx
+                r1 $ with-header resp |X-Content-Type-Options |nosniff
+              with-header r1 |X-Frame-Options |DENY
+          :schema $ quote $ Fn WebContext
+            Fn WebContext (-> HttpResponse) (:features :io)
+            -> HttpResponse
+            :features :io
+        'serve-http $ %{} 'CodeEntry
+          :doc "|Top-level WASI HTTP request adapter: parses path/query, manages X-Request-Id, executes middlewares + router, logs JSON access event, and returns HttpResponse."
+          :code $ quote $ defn serve-http (middlewares routes req)
+            let
+                t0 $ monotonic-time-ms
+                req-id $ resolve-request-id! req
+                raw-split $ split-raw-path $ :path req
+                clean-path $ .unwrap-or (.get raw-split 0) |/
+                raw-query $ .unwrap-or (.get raw-split 1) |
+              match (parse-query raw-query)
+                (:err msg)
+                  let
+                      err $ with-error-request-id
+                        bad-request $ str "|invalid query string: " msg
+                        , req-id
+                      resp $ with-header (error-response err) |X-Request-Id req-id
+                      dt $ - (monotonic-time-ms) t0
+                    emit-access-log! req-id (:method req) clean-path (:status resp) dt
+                    Result :ok resp
+                (:ok query-map)
+                  let
+                      ctx $ WebContext :request req :method (:method req) :path clean-path :raw-query raw-query :query query-map :params ({}) :request-id req-id :principal None
+                      pipeline $ apply-middlewares middlewares $ router-handler routes
+                      raw-resp $ pipeline ctx
+                      final-resp $ with-header raw-resp |X-Request-Id req-id
+                      dt $ - (monotonic-time-ms) t0
+                    emit-access-log! req-id (:method req) clean-path (:status final-resp) dt
+                    Result :ok final-resp
+          :schema $ quote $ Fn
+            List $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+            List Route
+            , HttpRequest
+              -> $ Result HttpResponse String
+              :features :io
+        'split-path-segments $ %{} 'CodeEntry (:doc "|Split URL path into non-empty segments.")
+          :code $ quote $ defn split-path-segments (path)
+            .filter (.split path |/)
+              fn (seg)
+                not $ .empty? seg
+          :schema $ quote $ Fn String
+            -> $ List String
+          :tags $ #{} :internal
+        'unauthorized-bearer-response $ %{} 'CodeEntry
+          :doc "|Build a 401 JSON error response with WWW-Authenticate: Bearer."
+          :code $ quote $ defn unauthorized-bearer-response (ctx message)
+            with-header
+              error-response $ with-error-request-id (unauthorized message) (:request-id ctx)
+              , |WWW-Authenticate |Bearer
+          :schema $ quote $ Fn WebContext String (-> HttpResponse)
+          :tags $ #{} :internal
+        'valid-request-id? $ %{} 'CodeEntry
+          :doc "|Check that an incoming X-Request-Id is 1..=128 safe ASCII token characters."
+          :code $ quote $ defn valid-request-id? (s)
+            let
+                n $ .len s
+              and (>= n 1) (<= n 128) (safe-request-id-loop s 0 n)
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'wrap-route $ %{} 'CodeEntry (:doc "|Wrap a single Route handler with a middleware.")
+          :code $ quote $ defn wrap-route (mw route)
+            struct-with route $ :handler $ apply-middlewares ([] mw) (:handler route)
+          :schema $ quote $ Fn
+            Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+            , Route (-> Route)
+        'wrap-routes $ %{} 'CodeEntry
+          :doc "|Wrap a group of Route handlers with a list of middlewares."
+          :code $ quote $ defn wrap-routes (middlewares routes)
+            .map routes $ fn (route)
+              struct-with route $ :handler $ apply-middlewares middlewares (:handler route)
+          :schema $ quote $ Fn
+            List $ Fn WebContext
+              Fn WebContext (-> HttpResponse) (:features :io)
+              -> HttpResponse
+              :features :io
+            List Route
+            -> $ List Route
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.router $ :require
+          calcit.std.encoding :refer $ url-decode
+          calcit.web.http :refer $ ascii-lower bad-request error-response forbidden header no-content-response not-found method-not-allowed parse-cookies parse-query split-raw-path unauthorized with-error-request-id with-header
+          calcit.web.auth :refer $ AuthPrincipal buffer->hex open-session verify-jwt-hs256 verify-shared-secret
+    'calcit.web.test $ %{} 'FileEntry
+      :defs $ {}
+        'main! $ %{} 'CodeEntry
+          :doc "|Run the complete calcit.web regression suite across Native and WASI 0.3 command targets."
+          :code $ quote $ defn main! () (run-http-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
+          :schema $ quote $ Fn (-> Unit) (:features :io)
+        'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for test runner.")
+          :code $ quote $ defn reload! () &unit
+          :schema $ quote $ Fn (-> Unit)
+        'resp-body-string $ %{} 'CodeEntry (:doc "|Extract UTF-8 body string from HttpResponse.")
+          :code $ quote $ defn resp-body-string (resp)
+            match (:body resp)
+              (:empty) |
+              (:text s) s
+              (:bytes b)
+                .unwrap-or (.to-utf8 b) |
+          :schema $ quote $ Fn HttpResponse (-> String)
+          :tags $ #{} :internal
+        'resp-header $ %{} 'CodeEntry
+          :doc "|Helper reading a header case-insensitively from HttpResponse."
+          :code $ quote $ defn resp-header (resp name)
+            let
+                dummy-req $ HttpRequest :method (HttpMethod :get) :path |/ :headers (:headers resp) :body $ HttpBody :empty
+              header dummy-req name
+          :schema $ quote $ Fn HttpResponse String
+            -> $ Option String
+          :tags $ #{} :internal
+        'run-auth-tests! $ %{} 'CodeEntry
+          :doc "|Verify Argon2id, JWT HS256 & EdDSA, ChaCha20-Poly1305 encrypted cookies with AAD, and constant-time shared secrets."
+          :code $ quote $ defn run-auth-tests! ()
+            let
+                raw $ &buffer 0 1 2 250 251 252 253 254 255
+                hex $ buffer->hex raw
+                b64 $ buffer->base64url raw
+              assert= (Result :ok raw) (hex->buffer hex)
+              assert= (Result :ok raw) (base64url->buffer b64)
+              assert= true $ .err? $ hex->buffer |zz
+              assert= true $ .err? $ base64url->buffer |+/8=
+            let
+                salt16 $ .to-utf8-bytes |0123456789abcdef
+              match (hash-password-with-salt "|s3cr3t-密码!" salt16)
+                (:err e) (raise e)
+                (:ok phc)
+                  do
+                    assert= true $ .starts-with? phc |$argon2id$v=19$
+                    assert= (Result :ok true) (verify-password "|s3cr3t-密码!" phc)
+                    assert= (Result :ok false) (verify-password |wrong-password phc)
+              match (hash-password |random-salted-pw)
+                (:err e) (raise e)
+                (:ok phc2)
+                  assert= (Result :ok true) (verify-password |random-salted-pw phc2)
+              assert= true $ .err? $ hash-password-with-salt |pw (.to-utf8-bytes |short)
+              assert= true $ .err? $ verify-password |pw |not-a-valid-phc
+            let
+                p $ AuthPrincipal :subject |user-101 :roles ([] |member |editor) :issued-at-ms 1700000000000 :expires-at-ms 1700003600000 :session-id |sess-abc
+                hs-key $ .to-utf8-bytes |hs256-super-secret-key-32-bytes!
+                wrong-hs-key $ .to-utf8-bytes |hs256-wrong-secret-key-32-bytes!
+              match (sign-jwt-hs256 hs-key p)
+                (:err e) (raise e)
+                (:ok jwt)
+                  do
+                    assert= (Result :ok p) (verify-jwt-hs256 hs-key jwt 1700001000000)
+                    assert= true $ .err? $ verify-jwt-hs256 hs-key jwt 1700003600000
+                    assert= true $ .err? $ verify-jwt-hs256 wrong-hs-key jwt 1700001000000
+                    assert= true $ .err? $ verify-jwt-hs256 hs-key (str jwt |x) 1700001000000
+              let
+                  ed-seed $ &buffer 157 97 177 157 239 253 90 96 186 132 74 244 146 236 44 196 68 73 197 105 123 50 105 25 112 59 172 3 28 174 127 96
+                  other-seed $ &buffer 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+                match (derive-ed25519-public-key ed-seed)
+                  (:err e) (raise e)
+                  (:ok pubkey)
+                    match (derive-ed25519-public-key other-seed)
+                      (:err e) (raise e)
+                      (:ok wrong-pubkey)
+                        match (sign-jwt-eddsa ed-seed p)
+                          (:err e) (raise e)
+                          (:ok ed-jwt)
+                            do
+                              assert= (Result :ok p) (verify-jwt-eddsa pubkey ed-jwt 1700001000000)
+                              assert= true $ .err? $ verify-jwt-eddsa pubkey ed-jwt 1700003600001
+                              assert= true $ .err? $ verify-jwt-eddsa wrong-pubkey ed-jwt 1700001000000
+                              assert= true $ .err? $ verify-jwt-hs256 hs-key ed-jwt 1700001000000
+              let
+                  aead-key $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  wrong-aead-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                  nonce12 $ .to-utf8-bytes |nonce-12byte
+                match (seal-session-with-nonce aead-key nonce12 |cw_sid p)
+                  (:err e) (raise e)
+                  (:ok tok)
+                    do
+                      assert= (Result :ok p) (open-session aead-key |cw_sid tok 1700001000000)
+                      assert= true $ .err? $ open-session aead-key |other_cookie_aad tok 1700001000000
+                      assert= true $ .err? $ open-session wrong-aead-key |cw_sid tok 1700001000000
+                      assert= true $ .err? $ open-session aead-key |cw_sid tok 1700003600000
+                      assert= true $ .err? $ open-session aead-key |cw_sid (str tok |A) 1700001000000
+                match (seal-session aead-key |cw_sid p)
+                  (:err e) (raise e)
+                  (:ok rnd-tok)
+                    assert= (Result :ok p) (open-session aead-key |cw_sid rnd-tok 1700001000000)
+            assert= true $ verify-shared-secret |cron-key-2026 |cron-key-2026
+            assert= false $ verify-shared-secret |cron-key-2026 |cron-key-2027
+            assert= false $ verify-shared-secret | |
+            assert= false $ verify-shared-secret | |non-empty
+            assert= false $ verify-shared-secret |non-empty |
+          :schema $ quote $ Fn (-> Unit) (:features :io)
+        'run-http-tests! $ %{} 'CodeEntry
+          :doc "|Verify calcit.web.http headers, percent-UTF-8 query, pagination, cookies, ETags, errors, and bounded body readers."
+          :code $ quote $ defn run-http-tests! ()
+            let
+                req $ HttpRequest :method (HttpMethod :post) :path |/api/search?q=%E4%BD%A0%E5%A5%BD+Calcit&tag=wasi&tag=web&page=2&limit=999#top :headers
+                  [] (make-header |X-Custom "|alpha\nbeta") (make-header |x-custom |second) (make-header |Cookie "|a=1; b=\"two\"") (make-header |cookie "|a=ignored; c=3") (make-header |If-None-Match "|\"old\", W/\"rev-42\"")
+                  , :body $ HttpBody :text "|{\"hello\":\"世界\"}"
+              assert= (Some |alphabeta) (header req |X-CUSTOM)
+              assert= ([] |alphabeta |second) (headers-named req |x-custom)
+              let
+                  sp $ split-raw-path $ :path req
+                assert= |/api/search $ .unwrap-or (.get sp 0) |
+                assert= |q=%E4%BD%A0%E5%A5%BD+Calcit&tag=wasi&tag=web&page=2&limit=999 $ .unwrap-or (.get sp 1) |
+                match
+                  parse-query $ .unwrap-or (.get sp 1) |
+                  (:err e) (raise e)
+                  (:ok q)
+                    do
+                      assert= (Some "|你好 Calcit") (query-first q |q)
+                      assert=
+                        Some $ [] |wasi |web
+                        .get q |tag
+                      assert=
+                        Result :ok $ Some 2
+                        query-int q |page
+                      assert= (Result :ok None) (query-int q |missing)
+                      assert=
+                        Result :ok $ PageParams :page 2 :limit 50 :offset 50
+                        parse-page-params q 20 50
+              match (parse-query |page=0)
+                (:err e) (raise e)
+                (:ok q0)
+                  assert= true $ .err? $ parse-page-params q0 20 50
+              match (parse-query |page=abc)
+                (:err e) (raise e)
+                (:ok qbad)
+                  do
+                    assert= true $ .err? $ query-int qbad |page
+                    assert= true $ .err? $ parse-page-params qbad 20 50
+              assert= true $ .err? $ percent-decode-utf8 |%E4%BD
+              assert= true $ .err? $ percent-decode-utf8 |%ZZ
+              let
+                  cookies $ parse-cookies req
+                assert= (Some |1) (.get cookies |a)
+                assert= (Some |two) (.get cookies |b)
+                assert= (Some |3) (.get cookies |c)
+              let
+                  spec $ CookieSpec :path |/app :max-age (Some 3600) :http-only true :secure false :same-site $ SameSite :strict
+                  c1 $ set-cookie-header |sid |v1 spec
+                  c2 $ clear-cookie-header |old spec
+                  resp0 $ with-headers
+                    ok-json $ JsonValue :bool true
+                    [] c1 c2 (make-header |X-Trace |t1) (make-header |x-trace |t2)
+                  dummy-req $ HttpRequest :method (HttpMethod :get) :path |/ :headers (:headers resp0) :body $ HttpBody :empty
+                assert= 2 $ .len $ headers-named dummy-req |set-cookie
+                assert= ([] |t2) (headers-named dummy-req |x-trace)
+              assert= true $ etag-matches? req |rev-42
+              assert= false $ etag-matches? req |rev-99
+              let
+                  r304 $ not-modified-response |rev-42
+                  r204 $ no-content-response
+                  r201 $ created-json $ JsonValue :object
+                    {} $ |id $ JsonValue :number 7
+                  rtxt $ text-response (assert-type 200 UInt16) |pong
+                  rhtm $ html-response (assert-type 200 UInt16) |<h1>Hi</h1>
+                assert= 304 $ :status r304
+                assert= (Some "|\"rev-42\"") (resp-header r304 |etag)
+                assert= 204 $ :status r204
+                assert= 201 $ :status r201
+                assert= (Some "|text/plain; charset=utf-8") (resp-header rtxt |content-type)
+                assert= (Some "|text/html; charset=utf-8") (resp-header rhtm |content-type)
+              assert= 400 $ :status $ bad-request |x
+              assert= 401 $ :status $ unauthorized |x
+              assert= 403 $ :status $ forbidden |x
+              assert= 404 $ :status $ not-found |x
+              assert= 405 $ :status $ method-not-allowed |x
+              assert= 413 $ :status $ payload-too-large |x
+              assert= 422 $ :status $ unprocessable |x
+              assert= 500 $ :status $ internal-error |x
+              assert= 502 $ :status $ bad-gateway |x
+              match (read-json-body req 64)
+                (:err _)
+                  raise "|expected read-json-body to succeed within 64 bytes"
+                (:ok jv)
+                  assert= "|{\"hello\":\"世界\"}" $ .to-json jv
+              match (read-body-text req 8)
+                (:ok _)
+                  raise "|expected read-body-text to enforce max-bytes -> 413"
+                (:err api-err)
+                  assert= 413 $ :status api-err
+              let
+                  bad-json-req $ HttpRequest :method (HttpMethod :post) :path |/ :headers ([]) :body $ HttpBody :text |{broken
+                  bad-utf8-req $ HttpRequest :method (HttpMethod :post) :path |/ :headers ([]) :body $ HttpBody :bytes (&buffer 255 254)
+                match (read-json-body bad-json-req 64)
+                  (:ok _) (raise "|expected malformed JSON to fail with 400")
+                  (:err api-err)
+                    assert= 400 $ :status api-err
+                match (read-body-text bad-utf8-req 64)
+                  (:ok _) (raise "|expected invalid UTF-8 bytes to fail with 400")
+                  (:err api-err)
+                    assert= 400 $ :status api-err
+          :schema $ quote $ Fn (-> Unit)
+        'run-router-and-demo-tests! $ %{} 'CodeEntry
+          :doc "|Verify router matching, 405 Allow, 404, CORS preflight, JWT/Cookie/Role/Cron middlewares, and demo service."
+          :code $ quote $ defn run-router-and-demo-tests! ()
+            let
+                r-health $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/health :headers
+                  [] (make-header |X-Request-Id |trace-001) (make-header |Origin |https://console.calcit.org)
+                  , :body (HttpBody :empty)
+              assert= 200 $ :status r-health
+              assert= (Some |trace-001) (resp-header r-health |x-request-id)
+              assert= (Some |https://console.calcit.org) (resp-header r-health |access-control-allow-origin)
+              assert= (Some |Origin) (resp-header r-health |vary)
+              assert= (Some |true) (resp-header r-health |access-control-allow-credentials)
+              assert= (Some |nosniff) (resp-header r-health |x-content-type-options)
+              assert= (Some |DENY) (resp-header r-health |x-frame-options)
+            let
+                r-304 $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/health :headers
+                  [] $ make-header |If-None-Match "|W/\"health-v1\""
+                  , :body (HttpBody :empty)
+              assert= 304 $ :status r-304
+            let
+                r-preflight $ unwrap-demo! $ HttpRequest :method (HttpMethod :options) :path |/api/admin/stats :headers
+                  [] (make-header |Origin |https://console.calcit.org) (make-header |Access-Control-Request-Method |GET)
+                  , :body (HttpBody :empty)
+              assert= 204 $ :status r-preflight
+              assert= (Some |https://console.calcit.org) (resp-header r-preflight |access-control-allow-origin)
+              assert= (Some |true) (resp-header r-preflight |access-control-allow-credentials)
+            let
+                r-bad-query $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/tasks?q=%ZZ :headers
+                  [] $ make-header |X-Request-Id "|bad id!"
+                  , :body (HttpBody :empty)
+              assert= 400 $ :status r-bad-query
+              match (resp-header r-bad-query |x-request-id)
+                (:none)
+                  raise "|expected generated X-Request-Id on 400 malformed query"
+                (:some rid)
+                  assert= 32 $ .len rid
+            let
+                r-param $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/tasks/item%2099 :headers ([]) :body (HttpBody :empty)
+                r-wild $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/static/js/bundle/app.mjs :headers ([]) :body (HttpBody :empty)
+                r-405 $ unwrap-demo! $ HttpRequest :method (HttpMethod :delete) :path |/api/tasks/item-99 :headers ([]) :body (HttpBody :empty)
+                r-404 $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/does-not-exist :headers ([]) :body (HttpBody :empty)
+              assert= 200 $ :status r-param
+              assert= true $ .includes? (resp-body-string r-param) "|\"task_id\":\"item 99\""
+              assert= 200 $ :status r-wild
+              assert= true $ .includes? (resp-body-string r-wild) "|\"filepath\":\"js/bundle/app.mjs\""
+              assert= 405 $ :status r-405
+              assert= (Some |GET) (resp-header r-405 |allow)
+              assert= 404 $ :status r-404
+              assert= true $ .includes? (resp-body-string r-404) "|\"code\":\"not_found\""
+            let
+                now $ floor $ unix-time-ms
+                user-p $ AuthPrincipal :subject |alice :roles ([] |user) :issued-at-ms now :expires-at-ms (+ now 60000) :session-id |sid-alice
+                admin-p $ AuthPrincipal :subject |admin :roles ([] |user |admin) :issued-at-ms now :expires-at-ms (+ now 60000) :session-id |sid-admin
+              match
+                sign-jwt-hs256 (demo-jwt-secret) user-p
+                (:err e) (raise e)
+                (:ok user-jwt)
+                  match
+                    sign-jwt-hs256 (demo-jwt-secret) admin-p
+                    (:err e) (raise e)
+                    (:ok admin-jwt)
+                      match
+                        seal-session (demo-cookie-key) (demo-cookie-name) user-p
+                        (:err e) (raise e)
+                        (:ok user-cookie)
+                          let
+                              r-unauth $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/me :headers ([]) :body (HttpBody :empty)
+                              r-me-jwt $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/me :headers
+                                [] $ make-header |Authorization $ str "|Bearer " user-jwt
+                                , :body (HttpBody :empty)
+                              r-me-cookie $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/me :headers
+                                [] $ make-header |Cookie $ str (demo-cookie-name) |= user-cookie
+                                , :body (HttpBody :empty)
+                              r-admin-403 $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/admin/stats :headers
+                                [] $ make-header |Authorization $ str "|Bearer " user-jwt
+                                , :body (HttpBody :empty)
+                              r-admin-200 $ unwrap-demo! $ HttpRequest :method (HttpMethod :get) :path |/api/admin/stats :headers
+                                [] $ make-header |Authorization $ str "|Bearer " admin-jwt
+                                , :body (HttpBody :empty)
+                            assert= 401 $ :status r-unauth
+                            assert= (Some |Bearer) (resp-header r-unauth |www-authenticate)
+                            assert= 200 $ :status r-me-jwt
+                            assert= true $ .includes? (resp-body-string r-me-jwt) "|\"subject\":\"alice\""
+                            assert= 200 $ :status r-me-cookie
+                            assert= true $ .includes? (resp-body-string r-me-cookie) "|\"subject\":\"alice\""
+                            assert= 403 $ :status r-admin-403
+                            assert= 200 $ :status r-admin-200
+              let
+                  r-cron-401-missing $ unwrap-demo! $ HttpRequest :method (HttpMethod :post) :path |/_internal/cron/tick :headers ([]) :body (HttpBody :empty)
+                  r-cron-401-wrong $ unwrap-demo! $ HttpRequest :method (HttpMethod :post) :path |/_internal/cron/tick :headers
+                    [] $ make-header |X-Cron-Secret |wrong-secret
+                    , :body (HttpBody :empty)
+                  r-cron-200 $ unwrap-demo! $ HttpRequest :method (HttpMethod :post) :path |/_internal/cron/tick :headers
+                    [] $ make-header |X-Cron-Secret $ demo-cron-secret
+                    , :body (HttpBody :empty)
+                assert= 401 $ :status r-cron-401-missing
+                assert= 401 $ :status r-cron-401-wrong
+                assert= 200 $ :status r-cron-200
+                assert= true $ .includes? (resp-body-string r-cron-200) "|\"job\":\"cron-tick\""
+              let
+                  jwt-only-routes $ []
+                    wrap-route
+                      bearer-jwt-hs256-middleware $ demo-jwt-secret
+                      Route :method (HttpMethod :get) :pattern |/jwt-only :handler $ fn (_c)
+                        ok-json $ JsonValue :bool true
+                    wrap-route
+                      cookie-session-middleware (demo-cookie-key) (demo-cookie-name)
+                      Route :method (HttpMethod :get) :pattern |/cookie-only :handler $ fn (_c)
+                        ok-json $ JsonValue :bool true
+                match
+                  sign-jwt-hs256 (demo-jwt-secret) user-p
+                  (:err e) (raise e)
+                  (:ok ujwt)
+                    match
+                      serve-http
+                        [] $ cors-middleware $ default-cors-config ([] |*)
+                        , jwt-only-routes $ HttpRequest :method (HttpMethod :get) :path |/jwt-only :headers
+                          [] $ make-header |Authorization $ str "|Bearer " ujwt
+                          , :body $ HttpBody :empty
+                      (:err e) (raise e)
+                      (:ok rj)
+                        assert= 200 $ :status rj
+                match
+                  seal-session (demo-cookie-key) (demo-cookie-name) user-p
+                  (:err e) (raise e)
+                  (:ok ucookie)
+                    match
+                      serve-http ([]) jwt-only-routes $ HttpRequest :method (HttpMethod :get) :path |/cookie-only :headers
+                        [] $ make-header |Cookie $ str (demo-cookie-name) |= ucookie
+                        , :body $ HttpBody :empty
+                      (:err e) (raise e)
+                      (:ok rc)
+                        assert= 200 $ :status rc
+          :schema $ quote $ Fn (-> Unit) (:features :io)
+        'unwrap-demo! $ %{} 'CodeEntry
+          :doc "|Invoke calcit.web.demo/handle-request and unwrap HttpResponse."
+          :code $ quote $ defn unwrap-demo! (req)
+            match (handle-request req)
+              (:ok resp) resp
+              (:err e) (raise e)
+          :schema $ quote $ Fn HttpRequest (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.test $ :require
+          calcit.web.http :refer $ ApiError CookieSpec PageParams SameSite bad-gateway bad-request clear-cookie-header created-json default-session-cookie-spec error-response etag-matches? forbidden header headers-named html-response internal-error json-response make-header method-not-allowed no-content-response not-found not-modified-response ok-json parse-cookies parse-page-params parse-query payload-too-large percent-decode-utf8 query-first query-int read-body-text read-json-body set-cookie-header split-raw-path text-response unauthorized unprocessable with-error-request-id with-header with-headers
+          calcit.web.auth :refer $ AuthPrincipal base64url->buffer buffer->base64url buffer->hex derive-ed25519-public-key hash-password hash-password-with-salt hex->buffer open-session seal-session seal-session-with-nonce sign-jwt-eddsa sign-jwt-hs256 verify-jwt-eddsa verify-jwt-hs256 verify-password verify-shared-secret
+          calcit.web.router :refer $ CorsConfig Route WebContext apply-middlewares bearer-jwt-hs256-middleware bearer-or-cookie-auth-middleware cookie-session-middleware cors-middleware cron-secret-middleware default-cors-config match-route-pattern require-role-middleware route-param router-handler security-headers-middleware serve-http wrap-route wrap-routes
+          calcit.web.demo :refer $ demo-cookie-key demo-cookie-name demo-cron-secret demo-jwt-secret handle-request
