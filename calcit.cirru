@@ -492,6 +492,7 @@
                 public-routes $ []
                   Route :method (HttpMethod :get) :pattern |/health :handler handle-health
                   Route :method (HttpMethod :post) :pattern |/auth/login :handler handle-login
+                  Route :method (HttpMethod :post) :pattern |/api/upload :handler handle-upload
                   Route :method (HttpMethod :get) :pattern |/api/tasks :handler handle-list-tasks
                   Route :method (HttpMethod :get) :pattern |/api/tasks/:id :handler handle-get-task
                   Route :method (HttpMethod :get) :pattern |/static/*filepath :handler handle-static
@@ -597,17 +598,16 @@
           :schema $ quote $ Fn WebContext (-> HttpResponse)
           :tags $ #{} :internal
         'handle-health $ %{} 'CodeEntry
-          :doc "|GET /health handler with ETag conditional 304 support."
+          :doc "|GET /health handler with ETag conditional 304 support via respond-with-etag."
           :code $ quote $ defn handle-health (ctx)
-            if
-              etag-matches? (:request ctx) |health-v1
-              not-modified-response |health-v1
-              with-header
-                ok-json $ JsonValue :object $ {}
+            let
+                payload $ JsonValue :object $ {}
                   |ok $ JsonValue :bool true
                   |service $ JsonValue :string |calcit.web.demo
                   |status $ JsonValue :string |healthy
-                , |ETag "|\"health-v1\""
+              respond-with-etag (:request ctx) |health-v1 "|application/json; charset=utf-8"
+                HttpBody :text $ .to-json payload
+                []
           :schema $ quote $ Fn WebContext (-> HttpResponse)
           :tags $ #{} :internal
         'handle-list-tasks $ %{} 'CodeEntry
@@ -737,13 +737,42 @@
                     assert= true $ .includes? body-text "|\"topic\":\"deploy\""
             :tags $ #{} :pure
         'handle-static $ %{} 'CodeEntry
-          :doc "|GET /static/*filepath handler demonstrating trailing wildcard extraction."
+          :doc "|GET /static/*filepath handler demonstrating trailing wildcard extraction and mime-type-for-path lookup."
           :code $ quote $ defn handle-static (ctx)
             let
                 fp $ .unwrap-or (route-param ctx |filepath) |
               ok-json $ JsonValue :object $ {}
                 |ok $ JsonValue :bool true
                 |filepath $ JsonValue :string fp
+                |mime $ JsonValue :string $ mime-type-for-path fp
+          :schema $ quote $ Fn WebContext (-> HttpResponse)
+          :tags $ #{} :internal
+        'handle-upload $ %{} 'CodeEntry
+          :doc "|POST /api/upload multipart/form-data handler decoding UTF-8 'title' and binary-safe 'file' uploads."
+          :code $ quote $ defn handle-upload (ctx)
+            match
+              read-multipart-body (:request ctx) 262144 $ assert-type 16 UInt32
+              (:err api-err)
+                error-response $ with-error-request-id api-err $ :request-id ctx
+              (:ok parts)
+                let
+                    title-res $ match (find-part parts |title)
+                      (:none) (Result :ok |)
+                      (:some tp) (part-text tp)
+                  match title-res
+                    (:err msg)
+                      error-response $ with-error-request-id
+                        bad-request $ str "|invalid UTF-8 in 'title' field: " msg
+                        :request-id ctx
+                    (:ok title)
+                      let
+                          files $ find-parts parts |file
+                          file-jvs $ .map files $ fn (p) (upload-file->json p)
+                        ok-json $ JsonValue :object $ {}
+                          |ok $ JsonValue :bool true
+                          |part_count $ JsonValue :number $ .len parts
+                          |title $ JsonValue :string title
+                          |files $ JsonValue :array file-jvs
           :schema $ quote $ Fn WebContext (-> HttpResponse)
           :tags $ #{} :internal
         'json-string-field $ %{} 'CodeEntry
@@ -761,10 +790,28 @@
         'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for http-demo entry.")
           :code $ quote $ defn reload! () &unit
           :schema $ quote $ Fn (-> Unit)
+        'upload-file->json $ %{} 'CodeEntry
+          :doc "|Serialize an uploaded MultipartPart file entry into diagnostic JSON metadata including exact hex bytes for small payloads."
+          :code $ quote $ defn upload-file->json (part)
+            let
+                fname $ .unwrap-or (:filename part) |
+                raw-data $ :data part
+                byte-len $ .len raw-data
+                hex-preview $ if (<= byte-len 256) (buffer->hex raw-data) |
+              JsonValue :object $ {}
+                |name $ JsonValue :string $ :name part
+                |filename $ JsonValue :string fname
+                |content_type $ JsonValue :string $ .unwrap-or (:content-type part) |application/octet-stream
+                |detected_mime $ JsonValue :string $ mime-type-for-path fname
+                |byte_len $ JsonValue :number byte-len
+                |hex $ JsonValue :string hex-preview
+          :schema $ quote $ Fn MultipartPart (-> JsonValue)
+          :tags $ #{} :internal
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.demo $ :require
-          calcit.web.http :refer $ bad-request default-session-cookie-spec error-response etag-matches? internal-error make-header not-modified-response ok-json parse-page-params query-first read-json-body set-cookie-header unauthorized with-error-request-id with-header
-          calcit.web.auth :refer $ AuthPrincipal seal-session sign-jwt-hs256 verify-password
+          calcit.web.http :refer $ bad-request default-session-cookie-spec error-response internal-error make-header mime-type-for-path ok-json parse-page-params query-first read-json-body respond-with-etag set-cookie-header unauthorized with-error-request-id with-header
+          calcit.web.auth :refer $ AuthPrincipal buffer->hex seal-session sign-jwt-hs256 verify-password
+          calcit.web.multipart :refer $ MultipartPart find-part find-parts part-text read-multipart-body
           calcit.web.router :refer $ CorsConfig Route WebContext bearer-or-cookie-auth-middleware cors-middleware cron-secret-middleware require-role-middleware route-param security-headers-middleware serve-http wrap-route wrap-routes
           calcit.web.sse :refer $ sse-event sse-stream-response! sse-write-event!
     'calcit.web.http $ %{} 'FileEntry
@@ -783,6 +830,14 @@
         'PageParams $ %{} 'CodeEntry
           :doc "|Validated 1-based pagination parameters with computed 0-based offset."
           :code $ quote $ defstruct PageParams (:page Number) (:limit Number) (:offset Number)
+          :schema $ quote StructDef
+        'RateLimitDecision $ %{} 'CodeEntry
+          :doc "|Fixed-window rate-limit evaluation outcome carrying allowance, remaining quota, reset timestamp, retry-after seconds, and updated RateLimitWindow."
+          :code $ quote $ defstruct RateLimitDecision (:allowed Bool) (:limit UInt32) (:remaining UInt32) (:reset-at-ms Number) (:retry-after-secs UInt32) (:next-window RateLimitWindow)
+          :schema $ quote StructDef
+        'RateLimitWindow $ %{} 'CodeEntry
+          :doc "|Serializable fixed-window counter state pairing an integer window-id with current request count."
+          :code $ quote $ defstruct RateLimitWindow (:window-id Number) (:count UInt32)
           :schema $ quote StructDef
         'SameSite $ %{} 'CodeEntry
           :doc "|Cookie SameSite attribute policy (:lax, :strict, :none)."
@@ -847,6 +902,54 @@
           :code $ quote $ defn bad-request (message)
             ApiError :status (assert-type 400 UInt16) :code |bad_request :message message :request-id None
           :schema $ quote $ Fn String (-> ApiError)
+        'check-rate-limit-window $ %{} 'CodeEntry
+          :doc "|Evaluate a pure fixed-window rate limit given optional prior RateLimitWindow, current epoch milliseconds, window size in milliseconds, and max-requests quota."
+          :code $ quote $ defn check-rate-limit-window (prev-opt now-ms window-ms max-requests)
+            let
+                win-ms $ if (> window-ms 0) (floor window-ms) 1000
+                win-id $ floor $ / now-ms win-ms
+                reset-at-ms $ * (+ win-id 1) win-ms
+                prev-count $ match prev-opt
+                  (:none) (assert-type 0 UInt32)
+                  (:some prev)
+                    if
+                      = (:window-id prev) win-id
+                      :count prev
+                      assert-type 0 UInt32
+              if (< prev-count max-requests)
+                let
+                    next-count $ to-uint32-clamped $ + (.add prev-count 0) 1
+                    rem $ to-uint32-clamped $ - (.add max-requests 0) (.add next-count 0)
+                    next-win $ RateLimitWindow :window-id win-id :count next-count
+                  RateLimitDecision :allowed true :limit max-requests :remaining rem :reset-at-ms reset-at-ms :retry-after-secs (assert-type 0 UInt32) :next-window next-win
+                let
+                    raw-retry $ ceil $ / (- reset-at-ms now-ms) 1000
+                    retry-secs $ to-uint32-clamped $ if (< raw-retry 1) 1 raw-retry
+                    same-win $ RateLimitWindow :window-id win-id :count prev-count
+                  RateLimitDecision :allowed false :limit max-requests :remaining (assert-type 0 UInt32) :reset-at-ms reset-at-ms :retry-after-secs retry-secs :next-window same-win
+          :schema $ quote $ Fn (Option RateLimitWindow) Number Number UInt32 (-> RateLimitDecision)
+          :tests $ [] $ %{} 'TestEntry (:name |fixed-window-allow-exhaust-and-rollover)
+            :code $ quote $ let
+                cap $ assert-type 2 UInt32
+                d1 $ calcit.web.http/check-rate-limit-window None 10000 5000 cap
+                d2 $ calcit.web.http/check-rate-limit-window
+                  Some $ :next-window d1
+                  , 12000 5000 cap
+                d3 $ calcit.web.http/check-rate-limit-window
+                  Some $ :next-window d2
+                  , 12500 5000 cap
+                d4 $ calcit.web.http/check-rate-limit-window
+                  Some $ :next-window d3
+                  , 15000 5000 cap
+              assert= true $ :allowed d1
+              assert= (assert-type 1 UInt32) (:remaining d1)
+              assert= true $ :allowed d2
+              assert= (assert-type 0 UInt32) (:remaining d2)
+              assert= false $ :allowed d3
+              assert= (assert-type 3 UInt32) (:retry-after-secs d3)
+              assert= true $ :allowed d4
+              assert= (assert-type 1 UInt32) (:remaining d4)
+            :tags $ #{} :pure
         'clear-cookie-header $ %{} 'CodeEntry
           :doc "|Build a Set-Cookie HttpHeader that immediately expires the named cookie (Max-Age=0)."
           :code $ quote $ defn clear-cookie-header (name spec)
@@ -1021,6 +1124,56 @@
           :code $ quote $ defn method-not-allowed (message)
             ApiError :status (assert-type 405 UInt16) :code |method_not_allowed :message message :request-id None
           :schema $ quote $ Fn String (-> ApiError)
+        'mime-type-for-path $ %{} 'CodeEntry
+          :doc "|Return deterministic Content-Type header value for standard Web asset extensions, falling back to application/octet-stream."
+          :code $ quote $ defn mime-type-for-path (raw-path)
+            let
+                clean-path $ .unwrap-or
+                  .get (split-raw-path raw-path) 0
+                  , |
+                base $ path-basename clean-path
+              match (.rsplit-once base |.)
+                (:none) |application/octet-stream
+                (:some pair)
+                  let
+                      ext $ ascii-lower $ .unwrap-or (.get pair 1) |
+                    cond
+                        = ext |html
+                        , "|text/html; charset=utf-8"
+                      (or (= ext |mjs) (= ext |js))
+                        , "|text/javascript; charset=utf-8"
+                      (= ext |css) "|text/css; charset=utf-8"
+                      (= ext |json) "|application/json; charset=utf-8"
+                      (= ext |svg) |image/svg+xml
+                      (= ext |wasm) |application/wasm
+                      (= ext |png) |image/png
+                      (or (= ext |jpg) (= ext |jpeg))
+                        , |image/jpeg
+                      (= ext |webp) |image/webp
+                      (= ext |ico) |image/x-icon
+                      (= ext |txt) "|text/plain; charset=utf-8"
+                      (= ext |pdf) |application/pdf
+                      true |application/octet-stream
+          :schema $ quote $ Fn String (-> String)
+          :tests $ [] $ %{} 'TestEntry (:name |standard-web-extensions-and-fallback)
+            :code $ quote $ do
+              assert= "|text/html; charset=utf-8" $ calcit.web.http/mime-type-for-path |/index.html
+              assert= "|text/javascript; charset=utf-8" $ calcit.web.http/mime-type-for-path |/assets/app.MJS?v=1
+              assert= "|text/javascript; charset=utf-8" $ calcit.web.http/mime-type-for-path |bundle.js
+              assert= "|text/css; charset=utf-8" $ calcit.web.http/mime-type-for-path |/styles/main.css
+              assert= "|application/json; charset=utf-8" $ calcit.web.http/mime-type-for-path |manifest.json
+              assert= |image/svg+xml $ calcit.web.http/mime-type-for-path |icon.svg
+              assert= |application/wasm $ calcit.web.http/mime-type-for-path |/pkg/module.wasm
+              assert= |image/png $ calcit.web.http/mime-type-for-path |avatar.PNG
+              assert= |image/jpeg $ calcit.web.http/mime-type-for-path |photo.jpg
+              assert= |image/jpeg $ calcit.web.http/mime-type-for-path |photo.JPEG
+              assert= |image/webp $ calcit.web.http/mime-type-for-path |banner.webp
+              assert= |image/x-icon $ calcit.web.http/mime-type-for-path |/favicon.ico
+              assert= "|text/plain; charset=utf-8" $ calcit.web.http/mime-type-for-path |notes.txt
+              assert= |application/pdf $ calcit.web.http/mime-type-for-path |manual.pdf
+              assert= |application/octet-stream $ calcit.web.http/mime-type-for-path |/releases/v1.0/binary
+              assert= |application/octet-stream $ calcit.web.http/mime-type-for-path |archive.bin
+            :tags $ #{} :pure
         'no-content-response $ %{} 'CodeEntry (:doc "|Build an empty 204 No Content HttpResponse.")
           :code $ quote $ defn no-content-response ()
             HttpResponse :status (assert-type 204 UInt16) :headers ([]) :body $ HttpBody :empty
@@ -1209,6 +1362,17 @@
           :schema $ quote $ Fn String
             -> $ Result Number String
           :tags $ #{} :internal
+        'path-basename $ %{} 'CodeEntry
+          :doc "|Extract filename component after the last '/' or '\\'."
+          :code $ quote $ defn path-basename (clean-path)
+            let
+                normalized $ .replace clean-path |\ |/
+              match (.rsplit-once normalized |/)
+                (:some pair)
+                  .unwrap-or (.get pair 1) |
+                (:none) normalized
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
         'payload-too-large $ %{} 'CodeEntry (:doc "|Construct a 413 payload_too_large ApiError.")
           :code $ quote $ defn payload-too-large (message)
             ApiError :status (assert-type 413 UInt16) :code |payload_too_large :message message :request-id None
@@ -1283,6 +1447,34 @@
             Map String $ List String
             , String
               -> $ Result (Option Number) String
+        'rate-limit-headers $ %{} 'CodeEntry
+          :doc "|Format X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, and (when rejected) Retry-After headers from a RateLimitDecision."
+          :code $ quote $ defn rate-limit-headers (decision)
+            let
+                reset-secs $ floor $ / (:reset-at-ms decision) 1000
+                base $ []
+                  make-header |X-RateLimit-Limit $ .to-string $ :limit decision
+                  make-header |X-RateLimit-Remaining $ .to-string $ :remaining decision
+                  make-header |X-RateLimit-Reset $ .to-string reset-secs
+              if (:allowed decision) base $ .append base $ make-header |Retry-After
+                .to-string $ :retry-after-secs decision
+          :schema $ quote $ Fn RateLimitDecision
+            -> $ List HttpHeader
+          :tests $ [] $ %{} 'TestEntry (:name |rate-limit-and-retry-after-headers)
+            :code $ quote $ let
+                cap $ assert-type 1 UInt32
+                d-ok $ calcit.web.http/check-rate-limit-window None 60000 10000 cap
+                d-deny $ calcit.web.http/check-rate-limit-window
+                  Some $ :next-window d-ok
+                  , 62000 10000 cap
+                req-ok $ HttpRequest :method (HttpMethod :get) :path |/ :headers (calcit.web.http/rate-limit-headers d-ok) :body $ HttpBody :empty
+                req-deny $ HttpRequest :method (HttpMethod :get) :path |/ :headers (calcit.web.http/rate-limit-headers d-deny) :body $ HttpBody :empty
+              assert= (Some |1) (calcit.web.http/header req-ok |x-ratelimit-limit)
+              assert= (Some |0) (calcit.web.http/header req-ok |x-ratelimit-remaining)
+              assert= (Some |70) (calcit.web.http/header req-ok |x-ratelimit-reset)
+              assert= None $ calcit.web.http/header req-ok |retry-after
+              assert= (Some |8) (calcit.web.http/header req-deny |retry-after)
+            :tags $ #{} :pure
         'read-body-text $ %{} 'CodeEntry
           :doc "|Decode HttpRequest body as UTF-8 text after enforcing max-bytes (413 on overflow, 400 on invalid UTF-8)."
           :code $ quote $ defn read-body-text (req max-bytes)
@@ -1388,6 +1580,44 @@
                       Result :err $ bad-request $ str "|invalid JSON body: " msg
           :schema $ quote $ Fn HttpRequest Number
             -> $ Result JsonValue ApiError
+        'respond-with-etag $ %{} 'CodeEntry
+          :doc "|Build a conditional ETag response: returns 304 Not Modified with ETag + extra-headers and empty body when If-None-Match matches etag-token, or 200 OK with Content-Type, ETag, extra-headers, and body otherwise."
+          :code $ quote $ defn respond-with-etag (req etag-token content-type body extra-headers)
+            if (etag-matches? req etag-token)
+              with-headers (not-modified-response etag-token) extra-headers
+              let
+                  hdrs $ [] (make-header |Content-Type content-type)
+                    make-header |ETag $ format-etag-header etag-token
+                  base $ HttpResponse :status (assert-type 200 UInt16) :headers hdrs :body body
+                with-headers base extra-headers
+          :schema $ quote $ Fn HttpRequest String String HttpBody (List HttpHeader) (-> HttpResponse)
+          :tests $ [] $ %{} 'TestEntry (:name |conditional-200-vs-304-and-extra-headers)
+            :code $ quote $ let
+                miss-req $ HttpRequest :method (HttpMethod :get) :path |/asset.js :headers ([]) :body $ HttpBody :empty
+                hit-req $ HttpRequest :method (HttpMethod :get) :path |/asset.js :headers
+                  [] $ calcit.web.http/make-header |If-None-Match "|\"sha-256-abc\""
+                  , :body $ HttpBody :empty
+                weak-hit-req $ HttpRequest :method (HttpMethod :get) :path |/asset.js :headers
+                  [] $ calcit.web.http/make-header |If-None-Match "|W/\"sha-256-abc\""
+                  , :body $ HttpBody :empty
+                extra $ [] $ calcit.web.http/make-header |Cache-Control "|public, max-age=3600"
+                r200 $ calcit.web.http/respond-with-etag miss-req |sha-256-abc "|text/javascript; charset=utf-8" (HttpBody :text "|export default 1;") extra
+                r304 $ calcit.web.http/respond-with-etag hit-req |sha-256-abc "|text/javascript; charset=utf-8" (HttpBody :text "|export default 1;") extra
+                r304-weak $ calcit.web.http/respond-with-etag weak-hit-req |sha-256-abc "|text/javascript; charset=utf-8" (HttpBody :text "|export default 1;") extra
+                r200-probe $ HttpRequest :method (HttpMethod :get) :path |/ :headers (:headers r200) :body $ HttpBody :empty
+                r304-probe $ HttpRequest :method (HttpMethod :get) :path |/ :headers (:headers r304) :body $ HttpBody :empty
+              assert= 200 $ :status r200
+              assert= (HttpBody :text "|export default 1;") (:body r200)
+              assert= (Some "|\"sha-256-abc\"") (calcit.web.http/header r200-probe |etag)
+              assert= (Some "|text/javascript; charset=utf-8") (calcit.web.http/header r200-probe |content-type)
+              assert= (Some "|public, max-age=3600") (calcit.web.http/header r200-probe |cache-control)
+              assert= 304 $ :status r304
+              assert= (HttpBody :empty) (:body r304)
+              assert= (Some "|\"sha-256-abc\"") (calcit.web.http/header r304-probe |etag)
+              assert= (Some "|public, max-age=3600") (calcit.web.http/header r304-probe |cache-control)
+              assert= None $ calcit.web.http/header r304-probe |content-type
+              assert= 304 $ :status r304-weak
+            :tags $ #{} :pure
         'same-site-label $ %{} 'CodeEntry (:doc "|Format SameSite enum variant for Set-Cookie.")
           :code $ quote $ defn same-site-label (ss)
             match ss
@@ -1464,6 +1694,26 @@
               [] $ make-header |Content-Type "|text/plain; charset=utf-8"
               , :body $ HttpBody :text text
           :schema $ quote $ Fn UInt16 String (-> HttpResponse)
+        'to-uint32-clamped $ %{} 'CodeEntry
+          :doc "|Clamp an integer Number into UInt32 range 0..=4294967295."
+          :code $ quote $ defn to-uint32-clamped (n)
+            if (<= n 0) (assert-type 0 UInt32)
+              match
+                number->uint32 $ floor n
+                (:ok u) u
+                (:err _) (assert-type 4294967295 UInt32)
+          :schema $ quote $ Fn Number (-> UInt32)
+          :tags $ #{} :internal
+        'too-many-requests $ %{} 'CodeEntry (:doc "|Construct a 429 too_many_requests ApiError.")
+          :code $ quote $ defn too-many-requests (message)
+            ApiError :status (assert-type 429 UInt16) :code |too_many_requests :message message :request-id None
+          :schema $ quote $ Fn String (-> ApiError)
+          :tests $ [] $ %{} 'TestEntry (:name |status-429-envelope)
+            :code $ quote $ let
+                err $ calcit.web.http/too-many-requests "|rate limit exceeded"
+              assert= 429 $ :status err
+              assert= |too_many_requests $ :code err
+            :tags $ #{} :pure
         'trim-cookie-ws $ %{} 'CodeEntry
           :doc "|Trim optional ASCII spaces and tabs around a Cookie token."
           :code $ quote $ defn trim-cookie-ws (s)
@@ -1513,6 +1763,806 @@
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.http $ :require
           calcit.std.encoding :refer $ utf8-bytes->string
+    'calcit.web.multipart $ %{} 'FileEntry
+      :defs $ {}
+        'DispositionMeta $ %{} 'CodeEntry
+          :doc "|Validated Content-Disposition form-data field name and optional filename."
+          :code $ quote $ defstruct DispositionMeta (:name String)
+            :filename $ Option String
+          :schema $ quote StructDef
+          :tags $ #{} :internal
+        'HeaderParam $ %{} 'CodeEntry
+          :doc "|Parsed lowercased header parameter key-value pair."
+          :code $ quote $ defstruct HeaderParam (:key String) (:value String)
+          :schema $ quote StructDef
+          :tags $ #{} :internal
+        'MultipartPart $ %{} 'CodeEntry
+          :doc "|Nominal RFC 7578 multipart/form-data part preserving raw binary Buffer payload alongside parsed field name, optional filename, optional Content-Type, and part headers."
+          :code $ quote $ defstruct MultipartPart (:name String)
+            :filename $ Option String
+            :content-type $ Option String
+            :headers $ List HttpHeader
+            :data Buffer
+          :schema $ quote StructDef
+        'PartHeaderMeta $ %{} 'CodeEntry
+          :doc "|Parsed multipart part header metadata prior to attaching binary Buffer payload."
+          :code $ quote $ defstruct PartHeaderMeta (:name String)
+            :filename $ Option String
+            :content-type $ Option String
+            :headers $ List HttpHeader
+          :schema $ quote StructDef
+          :tags $ #{} :internal
+        'QuotedScanResult $ %{} 'CodeEntry
+          :doc "|Unescaped quoted-string parameter value paired with next scan index."
+          :code $ quote $ defstruct QuotedScanResult (:value String) (:next-idx Number)
+          :schema $ quote StructDef
+          :tags $ #{} :internal
+        'collect-part-headers-named-loop $ %{} 'CodeEntry
+          :doc "|Collect all header values matching target-lower (ASCII case-insensitive)."
+          :code $ quote $ defn collect-part-headers-named-loop (headers idx len target-lower acc)
+            if (>= idx len) acc $ match (.get headers idx)
+              (:none) acc
+              (:some h)
+                if
+                  =
+                    ascii-lower $ :name h
+                    , target-lower
+                  recur headers (+ idx 1) len target-lower $ .append acc $ :value h
+                  recur headers (+ idx 1) len target-lower acc
+          :schema $ quote $ Fn (List HttpHeader) Number Number String (List String)
+            -> $ List String
+          :tags $ #{} :internal
+        'concat-buffers $ %{} 'CodeEntry
+          :doc "|Concatenate a list of binary Buffers losslessly via hexadecimal framing."
+          :code $ quote $ defn concat-buffers (buffers)
+            let
+                joined-hex $ foldl buffers | $ fn (acc b)
+                  str acc $ buffer->hex b
+              if (.empty? joined-hex)
+                Result :ok $ &buffer
+                try-parse-cirru-edn-as (str "|buf " joined-hex) Buffer
+          :schema $ quote $ Fn (List Buffer)
+            -> $ Result Buffer String
+          :tags $ #{} :internal
+        'contains-crlf? $ %{} 'CodeEntry (:doc "|Check whether string contains CR or LF.")
+          :code $ quote $ defn contains-crlf? (s)
+            or (.includes? s "|") (.includes? s "|\n")
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'extract-multipart-boundary $ %{} 'CodeEntry
+          :doc "|Extract and validate RFC 2046/7578 boundary from Content-Type: multipart/form-data; boundary=... (case-insensitive media type, supporting unquoted and quoted boundaries of 1..=70 printable ASCII characters)."
+          :code $ quote $ defn extract-multipart-boundary (raw-content-type)
+            match (.split-once raw-content-type |;)
+              (:none)
+                let
+                    essence $ ascii-lower $ trim-ows raw-content-type
+                  if (= essence |multipart/form-data)
+                    Result :err "|multipart/form-data Content-Type is missing boundary parameter"
+                    Result :err "|Content-Type must be multipart/form-data"
+              (:some pair)
+                let
+                    essence $ ascii-lower $ trim-ows
+                      .unwrap-or (.get pair 0) |
+                    params-raw $ .unwrap-or (.get pair 1) |
+                  if
+                    not $ = essence |multipart/form-data
+                    Result :err "|Content-Type must be multipart/form-data"
+                    match (parse-media-params params-raw)
+                      (:err msg) (Result :err msg)
+                      (:ok params)
+                        let
+                            boundaries $ find-all-param-values-loop params 0 (.len params) |boundary $ []
+                          cond
+                              = (.len boundaries) 0
+                              Result :err "|multipart/form-data Content-Type is missing boundary parameter"
+                            (> (.len boundaries) 1)
+                              Result :err "|duplicate boundary parameter in Content-Type"
+                            true $ validate-boundary $ .unwrap-or (.get boundaries 0) |
+          :schema $ quote $ Fn String
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry
+            :name |unquoted-quoted-case-insensitive-and-rfc2046-bounds
+            :code $ quote $ let
+                b70 $ .repeat |a 70
+                b71 $ .repeat |a 71
+              assert= (Result :ok |----WebKitFormBoundary7MA4YWxkTrZu0gW)
+                calcit.web.multipart/extract-multipart-boundary "|multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW"
+              assert= (Result :ok |gc0p4Jq0M2Yt08jU534c0p)
+                calcit.web.multipart/extract-multipart-boundary "|Multipart/Form-Data; charset=utf-8; BOUNDARY=\"gc0p4Jq0M2Yt08jU534c0p\""
+              assert= (Result :ok |b;with;semis) (calcit.web.multipart/extract-multipart-boundary "|multipart/form-data; boundary=\"b;with;semis\"")
+              assert= (Result :ok b70)
+                calcit.web.multipart/extract-multipart-boundary $ str "|multipart/form-data; boundary=" b70
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary |application/json
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary "|multipart/mixed; boundary=abc"
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary |multipart/form-data
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary "|multipart/form-data; boundary="
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary "|multipart/form-data; boundary=\"\""
+              assert= true $ .err? $ calcit.web.multipart/extract-multipart-boundary (str "|multipart/form-data; boundary=" b71)
+            :tags $ #{} :pure
+        'extract-part-header-meta $ %{} 'CodeEntry
+          :doc "|Parse multipart part header block into validated PartHeaderMeta."
+          :code $ quote $ defn extract-part-header-meta (hdr-text)
+            let
+                lines $ .split hdr-text "|\n"
+              match
+                parse-header-lines-loop lines 0 (.len lines) ([])
+                (:err msg) (Result :err msg)
+                (:ok headers)
+                  let
+                      hlen $ .len headers
+                      disps $ collect-part-headers-named-loop headers 0 hlen |content-disposition $ []
+                      cts $ collect-part-headers-named-loop headers 0 hlen |content-type $ []
+                    cond
+                        = (.len disps) 0
+                        Result :err "|multipart part missing Content-Disposition header"
+                      (> (.len disps) 1)
+                        Result :err "|multipart part has duplicate Content-Disposition headers"
+                      (> (.len cts) 1)
+                        Result :err "|multipart part has duplicate Content-Type headers"
+                      true $ match
+                        parse-disposition-header $ .unwrap-or (.get disps 0) |
+                        (:err msg) (Result :err msg)
+                        (:ok disp)
+                          let
+                              ct-opt $ if
+                                = (.len cts) 1
+                                let
+                                    ct-val $ trim-ows $ .unwrap-or (.get cts 0) |
+                                  if (.empty? ct-val) None $ Some ct-val
+                                , None
+                            Result :ok $ PartHeaderMeta :name (:name disp) :filename (:filename disp) :content-type ct-opt :headers headers
+          :schema $ quote $ Fn String
+            -> $ Result PartHeaderMeta String
+          :tags $ #{} :internal
+        'find-all-param-values-loop $ %{} 'CodeEntry
+          :doc "|Collect all parameter values matching target-key."
+          :code $ quote $ defn find-all-param-values-loop (params idx len target-key acc)
+            if (>= idx len) acc $ match (.get params idx)
+              (:none) acc
+              (:some p)
+                if
+                  = (:key p) target-key
+                  recur params (+ idx 1) len target-key $ .append acc $ :value p
+                  recur params (+ idx 1) len target-key acc
+          :schema $ quote $ Fn (List HeaderParam) Number Number String (List String)
+            -> $ List String
+          :tags $ #{} :internal
+        'find-hex-aligned $ %{} 'CodeEntry
+          :doc "|Locate first even-nibble byte-aligned occurrence of needle-hex within [start-byte, limit-bytes)."
+          :code $ quote $ defn find-hex-aligned (haystack-hex needle-hex start-byte limit-bytes)
+            let
+                needle-bytes $ / (.len needle-hex) 2
+              if
+                > (+ start-byte needle-bytes) limit-bytes
+                , None $ let
+                    sub $ .slice haystack-hex (* 2 start-byte)
+                      Some $ * 2 limit-bytes
+                  match (.find-index sub needle-hex)
+                    (:none) None
+                    (:some rel-hex)
+                      if
+                        = 0 $ .rem rel-hex 2
+                        Some $ + start-byte $ / rel-hex 2
+                        recur haystack-hex needle-hex
+                          + start-byte $ / (+ rel-hex 1) 2
+                          , limit-bytes
+          :schema $ quote $ Fn String String Number Number
+            -> $ Option Number
+          :tags $ #{} :internal
+        'find-part $ %{} 'CodeEntry
+          :doc "|Return the first MultipartPart whose :name equals name."
+          :code $ quote $ defn find-part (parts name)
+            find-part-loop parts 0 (.len parts) name
+          :schema $ quote $ Fn (List MultipartPart) String
+            -> $ Option MultipartPart
+          :tests $ [] $ %{} 'TestEntry (:name |first-matching-part-or-none)
+            :code $ quote $ let
+                p1 $ calcit.web.multipart/MultipartPart :name |tag :filename None :content-type None :headers ([]) :data $ .to-utf8-bytes |first
+                p2 $ calcit.web.multipart/MultipartPart :name |tag :filename None :content-type None :headers ([]) :data $ .to-utf8-bytes |second
+                parts $ [] p1 p2
+              assert= (Some p1) (calcit.web.multipart/find-part parts |tag)
+              assert= None $ calcit.web.multipart/find-part parts |missing
+            :tags $ #{} :pure
+        'find-part-loop $ %{} 'CodeEntry
+          :doc "|Tail-recursive scan locating the first MultipartPart matching target-name."
+          :code $ quote $ defn find-part-loop (parts idx len target-name)
+            if (>= idx len) None $ match (.get parts idx)
+              (:none) None
+              (:some p)
+                if
+                  = (:name p) target-name
+                  Some p
+                  recur parts (+ idx 1) len target-name
+          :schema $ quote $ Fn (List MultipartPart) Number Number String
+            -> $ Option MultipartPart
+          :tags $ #{} :internal
+        'find-parts $ %{} 'CodeEntry
+          :doc "|Return all MultipartPart entries whose :name equals name in wire order."
+          :code $ quote $ defn find-parts (parts name)
+            .filter parts $ fn (p)
+              = (:name p) name
+          :schema $ quote $ Fn (List MultipartPart) String
+            -> $ List MultipartPart
+          :tests $ [] $ %{} 'TestEntry (:name |all-matching-parts-in-order)
+            :code $ quote $ let
+                p1 $ calcit.web.multipart/MultipartPart :name |file :filename (Some |a.txt) :content-type None :headers ([]) :data $ .to-utf8-bytes |a
+                p2 $ calcit.web.multipart/MultipartPart :name |title :filename None :content-type None :headers ([]) :data $ .to-utf8-bytes |doc
+                p3 $ calcit.web.multipart/MultipartPart :name |file :filename (Some |b.txt) :content-type None :headers ([]) :data $ .to-utf8-bytes |b
+                matched $ calcit.web.multipart/find-parts ([] p1 p2 p3) |file
+              assert= ([] p1 p3) matched
+            :tags $ #{} :pure
+        'hex-matches-at? $ %{} 'CodeEntry
+          :doc "|Check whether needle-hex matches haystack-hex at exact byte offset byte-pos."
+          :code $ quote $ defn hex-matches-at? (haystack-hex needle-hex byte-pos total-bytes)
+            let
+                needle-bytes $ / (.len needle-hex) 2
+              if
+                or (< byte-pos 0)
+                  > (+ byte-pos needle-bytes) total-bytes
+                , false $ =
+                  .slice haystack-hex (* 2 byte-pos)
+                    Some $ * 2 $ + byte-pos needle-bytes
+                  , needle-hex
+          :schema $ quote $ Fn String String Number Number (-> Bool)
+          :tags $ #{} :internal
+        'invalid-header-name-char-loop $ %{} 'CodeEntry
+          :doc "|Check whether string contains characters disallowed in header or parameter names."
+          :code $ quote $ defn invalid-header-name-char-loop (s idx len)
+            if (>= idx len) false $ let
+                ch $ .slice s idx $ Some (+ idx 1)
+                c $ .get-char-code ch
+              if
+                or (<= c 32) (>= c 127) (= c 34) (= c 58) (= c 59) (= c 61) (= c 92)
+                , true $ recur s (+ idx 1) len
+          :schema $ quote $ Fn String Number Number (-> Bool)
+          :tags $ #{} :internal
+        'invalid-unquoted-val-char-loop $ %{} 'CodeEntry
+          :doc "|Check whether an unquoted parameter value contains whitespace, quotes, semicolons, backslashes, or control characters."
+          :code $ quote $ defn invalid-unquoted-val-char-loop (s idx len)
+            if (>= idx len) false $ let
+                ch $ .slice s idx $ Some (+ idx 1)
+                c $ .get-char-code ch
+              if
+                or (<= c 32) (>= c 127) (= c 34) (= c 59) (= c 92)
+                , true $ recur s (+ idx 1) len
+          :schema $ quote $ Fn String Number Number (-> Bool)
+          :tags $ #{} :internal
+        'multipart-essence? $ %{} 'CodeEntry
+          :doc "|Check whether Content-Type media essence is multipart/form-data (ASCII case-insensitive)."
+          :code $ quote $ defn multipart-essence? (raw-ct)
+            let
+                first-seg $ match (.split-once raw-ct |;)
+                  (:some pair)
+                    .unwrap-or (.get pair 0) |
+                  (:none) raw-ct
+              =
+                ascii-lower $ trim-ows first-seg
+                , |multipart/form-data
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'ows-char? $ %{} 'CodeEntry
+          :doc "|Check whether single-char string is HTTP optional whitespace (SP or HTAB)."
+          :code $ quote $ defn ows-char? (ch)
+            or (= ch "| ") (= ch "|\t")
+          :schema $ quote $ Fn String (-> Bool)
+          :tags $ #{} :internal
+        'parse-disposition-header $ %{} 'CodeEntry
+          :doc "|Validate RFC 7578 Content-Disposition: form-data; name=\"...\"; filename=\"...\"."
+          :code $ quote $ defn parse-disposition-header (raw-disp)
+            match (.split-once raw-disp |;)
+              (:none)
+                Result :err "|Content-Disposition must be form-data with name parameter"
+              (:some pair)
+                let
+                    disp-type $ ascii-lower $ trim-ows
+                      .unwrap-or (.get pair 0) |
+                    params-raw $ .unwrap-or (.get pair 1) |
+                  if
+                    not $ = disp-type |form-data
+                    Result :err "|Content-Disposition must be form-data"
+                    match (parse-media-params params-raw)
+                      (:err msg) (Result :err msg)
+                      (:ok params)
+                        let
+                            names $ find-all-param-values-loop params 0 (.len params) |name $ []
+                            filenames $ find-all-param-values-loop params 0 (.len params) |filename $ []
+                          cond
+                              = (.len names) 0
+                              Result :err "|Content-Disposition missing 'name' parameter"
+                            (> (.len names) 1)
+                              Result :err "|Content-Disposition has duplicate 'name' parameters"
+                            (> (.len filenames) 1)
+                              Result :err "|Content-Disposition has duplicate 'filename' parameters"
+                            true $ let
+                                field-name $ .unwrap-or (.get names 0) |
+                              if (.empty? field-name)
+                                Result :err "|Content-Disposition 'name' parameter must not be empty"
+                                let
+                                    filename-opt $ if
+                                      = (.len filenames) 1
+                                      .get filenames 0
+                                      , None
+                                  Result :ok $ DispositionMeta :name field-name :filename filename-opt
+          :schema $ quote $ Fn String
+            -> $ Result DispositionMeta String
+          :tags $ #{} :internal
+        'parse-header-lines-loop $ %{} 'CodeEntry
+          :doc "|Parse CRLF-delimited part header lines into List<HttpHeader>."
+          :code $ quote $ defn parse-header-lines-loop (lines idx len acc)
+            if (>= idx len) (Result :ok acc)
+              match (.get lines idx)
+                (:none) (Result :ok acc)
+                (:some line)
+                  match (.split-once line |:)
+                    (:none)
+                      Result :err "|malformed multipart part header line (missing ':')"
+                    (:some pair)
+                      let
+                          raw-name $ trim-ows $ .unwrap-or (.get pair 0) |
+                          raw-val $ trim-ows $ .unwrap-or (.get pair 1) |
+                        if
+                          or (.empty? raw-name)
+                            invalid-header-name-char-loop raw-name 0 $ .len raw-name
+                          Result :err "|invalid multipart part header name"
+                          recur lines (+ idx 1) len $ .append acc $ make-header raw-name raw-val
+          :schema $ quote $ Fn (List String) Number Number (List HttpHeader)
+            -> $ Result (List HttpHeader) String
+          :tags $ #{} :internal
+        'parse-media-params $ %{} 'CodeEntry
+          :doc "|Parse semicolon-delimited media-type or Content-Disposition parameters."
+          :code $ quote $ defn parse-media-params (params-raw)
+            parse-media-params-loop params-raw 0 (.len params-raw) ([])
+          :schema $ quote $ Fn String
+            -> $ Result (List HeaderParam) String
+          :tags $ #{} :internal
+        'parse-media-params-loop $ %{} 'CodeEntry
+          :doc "|Quote-aware semicolon-delimited header parameter parser loop."
+          :code $ quote $ defn parse-media-params-loop (s idx len acc)
+            let
+                i1 $ skip-ows s idx len
+              if (>= i1 len) (Result :ok acc)
+                if
+                  =
+                    .slice s i1 $ Some $ + i1 1
+                    , |;
+                  recur s (+ i1 1) len acc
+                  let
+                      eq-idx $ scan-until-eq-or-semi s i1 len
+                    if
+                      or (>= eq-idx len)
+                        not $ =
+                          .slice s eq-idx $ Some $ + eq-idx 1
+                          , |=
+                      Result :err "|malformed header parameter (expected '=')"
+                      let
+                          raw-key $ trim-ows $ .slice s i1 (Some eq-idx)
+                        if
+                          or (.empty? raw-key)
+                            invalid-header-name-char-loop raw-key 0 $ .len raw-key
+                          Result :err "|invalid header parameter name"
+                          let
+                              key $ ascii-lower raw-key
+                              val-start $ skip-ows s (+ eq-idx 1) len
+                            if (>= val-start len)
+                              Result :err $ str "|empty value for header parameter '" key |'
+                              if
+                                =
+                                  .slice s val-start $ Some $ + val-start 1
+                                  , "|\""
+                                match
+                                  scan-quoted-param s (+ val-start 1) len |
+                                  (:err msg) (Result :err msg)
+                                  (:ok q-res)
+                                    recur s (:next-idx q-res) len $ .append acc $ HeaderParam :key key :value (:value q-res)
+                                let
+                                    semi-idx $ scan-until-semi s val-start len
+                                    raw-val $ trim-ows $ .slice s val-start (Some semi-idx)
+                                  if
+                                    or (.empty? raw-val)
+                                      invalid-unquoted-val-char-loop raw-val 0 $ .len raw-val
+                                    Result :err $ str "|invalid unquoted value for header parameter '" key |'
+                                    let
+                                        next-i $ if (< semi-idx len) (+ semi-idx 1) len
+                                      recur s next-i len $ .append acc $ HeaderParam :key key :value raw-val
+          :schema $ quote $ Fn String Number Number (List HeaderParam)
+            -> $ Result (List HeaderParam) String
+          :tags $ #{} :internal
+        'parse-multipart-bytes $ %{} 'CodeEntry
+          :doc "|Parse an RFC 7578 multipart/form-data Buffer using binary-safe byte slicing, preserving raw non-UTF-8 bytes in :data and enforcing max-parts."
+          :code $ quote $ defn parse-multipart-bytes (body-buf boundary max-parts)
+            match (validate-boundary boundary)
+              (:err msg) (Result :err msg)
+              (:ok valid-b)
+                let
+                    total-bytes $ .len body-buf
+                  if (= total-bytes 0) (Result :err "|multipart body is empty")
+                    let
+                        body-hex $ buffer->hex body-buf
+                        dash-b-buf $ .to-utf8-bytes $ str |-- valid-b
+                        dash-b-hex $ buffer->hex dash-b-buf
+                        dash-b-len $ .len dash-b-buf
+                        crlf-dash-b-hex $ str |0d0a dash-b-hex
+                        first-pos-opt $ if (hex-matches-at? body-hex dash-b-hex 0 total-bytes) (Some dash-b-len)
+                          match (find-hex-aligned body-hex crlf-dash-b-hex 0 total-bytes)
+                            (:some idx)
+                              Some $ + idx $ + 2 dash-b-len
+                            (:none) None
+                      match first-pos-opt
+                        (:none) (Result :err "|multipart body missing opening boundary")
+                        (:some first-pos)
+                          parse-multipart-parts-loop body-hex total-bytes dash-b-hex dash-b-len crlf-dash-b-hex first-pos max-parts $ []
+          :schema $ quote $ Fn Buffer String UInt32
+            -> $ Result (List MultipartPart) String
+          :tests $ [] $ %{} 'TestEntry
+            :name |binary-safe-png-bytes-quoted-boundary-multi-file-and-limits
+            :code $ quote $ let
+                png-bytes $ &buffer 0x89 0x50 0x4e 0x47 0x00 0xff
+                b-tok |gc0p4Jq0M2Yt08jU534c0p
+                wire-res $ calcit.web.multipart/concat-buffers $ []
+                  .to-utf8-bytes $ str |-- b-tok "|\nContent-Disposition: form-data; name=\"title\"\n\n你好 WASI\n--" b-tok "|\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\nContent-Type: image/png\n\n"
+                  , png-bytes
+                    .to-utf8-bytes $ str "|\n--" b-tok "|\nContent-Disposition: form-data; name=\"file\"; filename=\"second.bin\"\nContent-Type: application/octet-stream\n\n"
+                    &buffer 0x02 0xd0 0x00 0xfe
+                    .to-utf8-bytes $ str "|\n--" b-tok "|--\n"
+                unclosed-buf $ .to-utf8-bytes "|--b1\nContent-Disposition: form-data; name=\"a\"\n\nhello\n"
+              match wire-res
+                (:err e) (raise e)
+                (:ok wire-buf)
+                  do
+                    match
+                      calcit.web.multipart/parse-multipart-bytes wire-buf b-tok $ assert-type 8 UInt32
+                      (:err e) (raise e)
+                      (:ok parts)
+                        do
+                          assert= 3 $ .len parts
+                          match (calcit.web.multipart/find-part parts |title)
+                            (:none) (raise "|expected title part")
+                            (:some tp)
+                              do
+                                assert= None $ :filename tp
+                                assert= (Result :ok "|你好 WASI") (calcit.web.multipart/part-text tp)
+                          let
+                              files $ calcit.web.multipart/find-parts parts |file
+                            assert= 2 $ .len files
+                            match (.get files 0)
+                              (:none) (raise "|expected first file")
+                              (:some f0)
+                                do
+                                  assert= (Some |sample.png) (:filename f0)
+                                  assert= (Some |image/png) (:content-type f0)
+                                  assert= png-bytes $ :data f0
+                                  assert= 6 $ .len $ :data f0
+                            match (.get files 1)
+                              (:none) (raise "|expected second file")
+                              (:some f1)
+                                do
+                                  assert= (Some |second.bin) (:filename f1)
+                                  assert= (&buffer 0x02 0xd0 0x00 0xfe) (:data f1)
+                    assert= true $ .err? $ calcit.web.multipart/parse-multipart-bytes wire-buf b-tok (assert-type 2 UInt32)
+                    assert= true $ .err? $ calcit.web.multipart/parse-multipart-bytes unclosed-buf |b1 (assert-type 8 UInt32)
+            :tags $ #{} :pure
+        'parse-multipart-parts-loop $ %{} 'CodeEntry
+          :doc "|Binary-safe multipart encapsulation scanner loop over byte-aligned hex offsets."
+          :code $ quote $ defn parse-multipart-parts-loop (body-hex total-bytes dash-b-hex dash-b-len crlf-dash-b-hex pos max-parts acc)
+            if (hex-matches-at? body-hex |2d2d pos total-bytes)
+              let
+                  after-close $ skip-lwsp-bytes body-hex (+ pos 2) total-bytes
+                if
+                  or (= after-close total-bytes) (hex-matches-at? body-hex |0d0a after-close total-bytes)
+                  Result :ok acc
+                  Result :err "|malformed multipart closing boundary line"
+              let
+                  after-lwsp $ skip-lwsp-bytes body-hex pos total-bytes
+                if
+                  not $ hex-matches-at? body-hex |0d0a after-lwsp total-bytes
+                  Result :err "|malformed multipart boundary line (expected CRLF)"
+                  let
+                      hdr-start $ + after-lwsp 2
+                      next-count $ + (.len acc) 1
+                    if (> next-count max-parts)
+                      Result :err $ str "|multipart body exceeds max-parts limit of " $ .to-string max-parts
+                      if (hex-matches-at? body-hex |0d0a hdr-start total-bytes)
+                        Result :err "|multipart part missing Content-Disposition header"
+                        match (find-hex-aligned body-hex |0d0a0d0a hdr-start total-bytes)
+                          (:none)
+                            Result :err "|multipart part headers missing CRLFCRLF terminator"
+                          (:some hdr-end)
+                            let
+                                early-boundary? $ match (find-hex-aligned body-hex crlf-dash-b-hex hdr-start hdr-end)
+                                  (:some _) true
+                                  (:none) false
+                              if early-boundary?
+                                Result :err "|multipart part headers missing CRLFCRLF before next boundary"
+                                let
+                                    data-start $ + hdr-end 4
+                                  match (find-hex-aligned body-hex crlf-dash-b-hex data-start total-bytes)
+                                    (:none) (Result :err "|multipart body missing closing boundary")
+                                    (:some data-end)
+                                      let
+                                          next-pos $ + data-end $ + 2 dash-b-len
+                                        match (slice-buffer-hex body-hex hdr-start hdr-end)
+                                          (:err msg) (Result :err msg)
+                                          (:ok hdr-buf)
+                                            match (.to-utf8 hdr-buf)
+                                              (:err msg)
+                                                Result :err $ str "|invalid UTF-8 in multipart part headers: " msg
+                                              (:ok hdr-text)
+                                                match (extract-part-header-meta hdr-text)
+                                                  (:err msg) (Result :err msg)
+                                                  (:ok meta)
+                                                    match (slice-buffer-hex body-hex data-start data-end)
+                                                      (:err msg) (Result :err msg)
+                                                      (:ok data-buf)
+                                                        let
+                                                            part $ MultipartPart :name (:name meta) :filename (:filename meta) :content-type (:content-type meta) :headers (:headers meta) :data data-buf
+                                                          recur body-hex total-bytes dash-b-hex dash-b-len crlf-dash-b-hex next-pos max-parts $ .append acc part
+          :schema $ quote $ Fn String Number String Number String Number UInt32 (List MultipartPart)
+            -> $ Result (List MultipartPart) String
+          :tags $ #{} :internal
+        'part-text $ %{} 'CodeEntry
+          :doc "|Strictly decode a MultipartPart binary :data Buffer as UTF-8 text."
+          :code $ quote $ defn part-text (part)
+            .to-utf8 $ :data part
+          :schema $ quote $ Fn MultipartPart
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |utf8-decode-and-invalid-binary-rejection)
+            :code $ quote $ let
+                txt-part $ calcit.web.multipart/MultipartPart :name |greeting :filename None :content-type None :headers ([]) :data $ .to-utf8-bytes "|你好 Multipart"
+                bin-part $ calcit.web.multipart/MultipartPart :name |raw :filename (Some |a.png) :content-type (Some |image/png) :headers ([]) :data $ &buffer 0x89 0x50 0x4e 0x47 0x00 0xff
+              assert= (Result :ok "|你好 Multipart") (calcit.web.multipart/part-text txt-part)
+              assert= true $ .err? $ calcit.web.multipart/part-text bin-part
+            :tags $ #{} :pure
+        'read-multipart-body $ %{} 'CodeEntry
+          :doc "|Validate Content-Type: multipart/form-data (415 on wrong media type), enforce max-bytes on :bytes and :text bodies (413), and parse up to max-parts binary-safe MultipartPart entries (400 on malformed boundary, framing, or Content-Disposition)."
+          :code $ quote $ defn read-multipart-body (req max-bytes max-parts)
+            match (header req |content-type)
+              (:none)
+                Result :err $ unsupported-media-type "|Content-Type must be multipart/form-data"
+              (:some raw-ct)
+                if
+                  not $ multipart-essence? raw-ct
+                  Result :err $ unsupported-media-type "|Content-Type must be multipart/form-data"
+                  match (extract-multipart-boundary raw-ct)
+                    (:err boundary-err)
+                      Result :err $ bad-request $ str "|invalid multipart Content-Type: " boundary-err
+                    (:ok boundary)
+                      match (read-raw-body-bytes req max-bytes)
+                        (:err api-err) (Result :err api-err)
+                        (:ok body-buf)
+                          match (parse-multipart-bytes body-buf boundary max-parts)
+                            (:ok parts) (Result :ok parts)
+                            (:err msg)
+                              Result :err $ bad-request $ str "|invalid multipart/form-data body: " msg
+          :schema $ quote $ Fn HttpRequest Number UInt32
+            -> $ Result (List MultipartPart) ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |http-415-413-400-and-valid-multipart-request)
+            :code $ quote $ let
+                png-bytes $ &buffer 0x89 0x50 0x4e 0x47 0x00 0xff
+                ct-quoted "|Multipart/Form-Data; boundary=\"quote-bound-01\""
+                wire-res $ calcit.web.multipart/concat-buffers $ []
+                  .to-utf8-bytes "|--quote-bound-01\nContent-Disposition: form-data; name=\"note\"\n\nhello\n--quote-bound-01\nContent-Disposition: form-data; name=\"blob\"; filename=\"p.png\"\nContent-Type: image/png\n\n"
+                  , png-bytes (.to-utf8-bytes "|\n--quote-bound-01--\n")
+              match wire-res
+                (:err e) (raise e)
+                (:ok wire-buf)
+                  let
+                      valid-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers
+                        [] $ calcit.web.http/make-header |Content-Type ct-quoted
+                        , :body $ HttpBody :bytes wire-buf
+                      text-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers
+                        [] $ calcit.web.http/make-header |Content-Type "|multipart/form-data; boundary=tb"
+                        , :body $ HttpBody :text "|--tb\nContent-Disposition: form-data; name=\"k\"\n\nval\n--tb--\n"
+                      json-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers
+                        [] $ calcit.web.http/make-header |Content-Type |application/json
+                        , :body $ HttpBody :text |{}
+                      no-ct-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers ([]) :body $ HttpBody :bytes wire-buf
+                      no-boundary-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers
+                        [] $ calcit.web.http/make-header |Content-Type |multipart/form-data
+                        , :body $ HttpBody :bytes wire-buf
+                      unclosed-req $ HttpRequest :method (HttpMethod :post) :path |/upload :headers
+                        [] $ calcit.web.http/make-header |Content-Type "|multipart/form-data; boundary=tb"
+                        , :body $ HttpBody :text "|--tb\nContent-Disposition: form-data; name=\"k\"\n\nunterminated"
+                    match
+                      calcit.web.multipart/read-multipart-body valid-req 4096 $ assert-type 4 UInt32
+                      (:err _)
+                        raise "|expected valid binary multipart request to succeed"
+                      (:ok parts)
+                        do
+                          assert= 2 $ .len parts
+                          match (calcit.web.multipart/find-part parts |blob)
+                            (:none) (raise "|expected blob part")
+                            (:some bp)
+                              assert= png-bytes $ :data bp
+                    match
+                      calcit.web.multipart/read-multipart-body valid-req 32 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected :bytes overflow to return 413")
+                      (:err err)
+                        assert= 413 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body text-req 10 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected :text overflow to return 413")
+                      (:err err)
+                        assert= 413 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body valid-req 4096 $ assert-type 1 UInt32
+                      (:ok _) (raise "|expected max-parts exceeded to return 400")
+                      (:err err)
+                        assert= 400 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body json-req 4096 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected application/json to return 415")
+                      (:err err)
+                        assert= 415 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body no-ct-req 4096 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected missing Content-Type to return 415")
+                      (:err err)
+                        assert= 415 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body no-boundary-req 4096 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected missing boundary param to return 400")
+                      (:err err)
+                        assert= 400 $ :status err
+                    match
+                      calcit.web.multipart/read-multipart-body unclosed-req 4096 $ assert-type 4 UInt32
+                      (:ok _) (raise "|expected missing closing boundary to return 400")
+                      (:err err)
+                        assert= 400 $ :status err
+            :tags $ #{} :pure
+        'read-raw-body-bytes $ %{} 'CodeEntry
+          :doc "|Extract bounded raw Buffer from HttpRequest (:bytes, :text, or :empty), returning 413 ApiError when exceeding max-bytes."
+          :code $ quote $ defn read-raw-body-bytes (req max-bytes)
+            if (< max-bytes 0)
+              Result :err $ payload-too-large "|request body exceeds max-bytes limit"
+              match (:body req)
+                (:empty)
+                  Result :ok $ &buffer
+                (:bytes buf)
+                  if
+                    > (.len buf) max-bytes
+                    Result :err $ payload-too-large $ str "|request body exceeds " max-bytes "| bytes"
+                    Result :ok buf
+                (:text s)
+                  if
+                    > (.utf8-byte-count s) max-bytes
+                    Result :err $ payload-too-large $ str "|request body exceeds " max-bytes "| bytes"
+                    Result :ok $ .to-utf8-bytes s
+          :schema $ quote $ Fn HttpRequest Number
+            -> $ Result Buffer ApiError
+          :tags $ #{} :internal
+        'scan-quoted-param $ %{} 'CodeEntry
+          :doc "|Parse an RFC 9110 quoted-string parameter value starting after opening quote."
+          :code $ quote $ defn scan-quoted-param (s idx len acc)
+            if (>= idx len) (Result :err "|unclosed quoted string in header parameter")
+              let
+                  ch $ .slice s idx $ Some (+ idx 1)
+                cond
+                    = ch |\
+                    if
+                      >= (+ idx 1) len
+                      Result :err "|dangling escape in quoted header parameter"
+                      let
+                          esc $ .slice s (+ idx 1)
+                            Some $ + idx 2
+                        if (contains-crlf? esc) (Result :err "|CR/LF not allowed in quoted header parameter")
+                          recur s (+ idx 2) len $ str acc esc
+                  (= ch "|\"")
+                    let
+                        after-q $ skip-ows s (+ idx 1) len
+                      if (>= after-q len)
+                        Result :ok $ QuotedScanResult :value acc :next-idx after-q
+                        if
+                          =
+                            .slice s after-q $ Some $ + after-q 1
+                            , |;
+                          Result :ok $ QuotedScanResult :value acc :next-idx $ + after-q 1
+                          Result :err "|unexpected trailing characters after quoted header parameter"
+                  true $ if (contains-crlf? ch) (Result :err "|CR/LF not allowed in quoted header parameter")
+                    recur s (+ idx 1) len $ str acc ch
+          :schema $ quote $ Fn String Number Number String
+            -> $ Result QuotedScanResult String
+          :tags $ #{} :internal
+        'scan-until-eq-or-semi $ %{} 'CodeEntry (:doc "|Scan forward until '=' or ';' or end of string.")
+          :code $ quote $ defn scan-until-eq-or-semi (s idx len)
+            if (>= idx len) len $ let
+                ch $ .slice s idx $ Some (+ idx 1)
+              if
+                or (= ch |=) (= ch |;)
+                , idx $ recur s (+ idx 1) len
+          :schema $ quote $ Fn String Number Number (-> Number)
+          :tags $ #{} :internal
+        'scan-until-semi $ %{} 'CodeEntry (:doc "|Scan forward until ';' or end of string.")
+          :code $ quote $ defn scan-until-semi (s idx len)
+            if (>= idx len) len $ let
+                ch $ .slice s idx $ Some (+ idx 1)
+              if (= ch |;) idx $ recur s (+ idx 1) len
+          :schema $ quote $ Fn String Number Number (-> Number)
+          :tags $ #{} :internal
+        'skip-lwsp-bytes $ %{} 'CodeEntry
+          :doc "|Advance byte offset past optional SP (0x20) or HTAB (0x09) bytes on a boundary line."
+          :code $ quote $ defn skip-lwsp-bytes (haystack-hex byte-pos total-bytes)
+            if (>= byte-pos total-bytes) total-bytes $ let
+                b-hex $ .slice haystack-hex (* 2 byte-pos)
+                  Some $ * 2 $ + byte-pos 1
+              if
+                or (= b-hex |20) (= b-hex |09)
+                recur haystack-hex (+ byte-pos 1) total-bytes
+                , byte-pos
+          :schema $ quote $ Fn String Number Number (-> Number)
+          :tags $ #{} :internal
+        'skip-ows $ %{} 'CodeEntry
+          :doc "|Advance index past HTTP optional whitespace (SP or HTAB)."
+          :code $ quote $ defn skip-ows (s idx len)
+            if (>= idx len) len $ let
+                ch $ .slice s idx $ Some (+ idx 1)
+              if (ows-char? ch)
+                recur s (+ idx 1) len
+                , idx
+          :schema $ quote $ Fn String Number Number (-> Number)
+          :tags $ #{} :internal
+        'slice-buffer-hex $ %{} 'CodeEntry
+          :doc "|Extract an exact raw binary Buffer slice [start-byte, end-byte) from lowercase hex representation."
+          :code $ quote $ defn slice-buffer-hex (haystack-hex start-byte end-byte)
+            if (<= end-byte start-byte)
+              Result :ok $ &buffer
+              let
+                  sub-hex $ .slice haystack-hex (* 2 start-byte)
+                    Some $ * 2 end-byte
+                try-parse-cirru-edn-as (str "|buf " sub-hex) Buffer
+          :schema $ quote $ Fn String Number Number
+            -> $ Result Buffer String
+          :tags $ #{} :internal
+        'trim-ows $ %{} 'CodeEntry
+          :doc "|Trim leading and trailing HTTP optional whitespace (SP and HTAB)."
+          :code $ quote $ defn trim-ows (s)
+            let
+                len $ .len s
+                start $ skip-ows s 0 len
+                end $ trim-ows-end s len
+              if (>= start end) | $ .slice s start $ Some end
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+        'trim-ows-end $ %{} 'CodeEntry
+          :doc "|Find exclusive end index after stripping trailing SP and HTAB."
+          :code $ quote $ defn trim-ows-end (s end-idx)
+            if (<= end-idx 0) 0 $ let
+                ch $ .slice s (- end-idx 1) (Some end-idx)
+              if (ows-char? ch)
+                recur s $ - end-idx 1
+                , end-idx
+          :schema $ quote $ Fn String Number (-> Number)
+          :tags $ #{} :internal
+        'validate-boundary $ %{} 'CodeEntry
+          :doc "|Enforce RFC 2046 §5.1.1 multipart boundary constraints (1..=70 printable ASCII chars, no trailing space)."
+          :code $ quote $ defn validate-boundary (boundary)
+            cond
+                .empty? boundary
+                Result :err "|multipart boundary must not be empty"
+              (or (> (.len boundary) 70) (> (.utf8-byte-count boundary) 70))
+                Result :err "|multipart boundary exceeds RFC 2046 70-character limit"
+              (.ends-with? boundary "| ") (Result :err "|multipart boundary must not end with space")
+              (not (validate-boundary-chars-loop boundary 0 (.len boundary)))
+                Result :err "|multipart boundary contains non-printable or non-ASCII characters"
+              true $ Result :ok boundary
+          :schema $ quote $ Fn String
+            -> $ Result String String
+          :tags $ #{} :internal
+        'validate-boundary-chars-loop $ %{} 'CodeEntry
+          :doc "|Verify all boundary characters are printable US-ASCII (32..=126)."
+          :code $ quote $ defn validate-boundary-chars-loop (b idx len)
+            if (>= idx len) true $ let
+                ch $ .slice b idx $ Some (+ idx 1)
+                c $ .get-char-code ch
+              if
+                and (>= c 32) (<= c 126)
+                recur b (+ idx 1) len
+                , false
+          :schema $ quote $ Fn String Number Number (-> Bool)
+          :tags $ #{} :internal
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.multipart $ :require
+          calcit.web.http :refer $ ApiError ascii-lower bad-request header make-header payload-too-large unsupported-media-type
+          calcit.web.auth :refer $ buffer->hex
     'calcit.web.router $ %{} 'FileEntry
       :defs $ {}
         'CorsConfig $ %{} 'CodeEntry
@@ -2289,9 +3339,22 @@
           calcit.web.http :refer $ make-header
     'calcit.web.test $ %{} 'FileEntry
       :defs $ {}
+        'build-demo-multipart-body $ %{} 'CodeEntry
+          :doc "|Build a binary multipart/form-data wire Buffer combining a UTF-8 title field and raw binary PNG payload."
+          :code $ quote $ defn build-demo-multipart-body (boundary title png-buf)
+            let
+                p1 $ .to-utf8-bytes $ str |-- boundary "|\nContent-Disposition: form-data; name=\"title\"\n\n" title "|\n--" boundary "|\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\nContent-Type: image/png\n\n"
+                p3 $ .to-utf8-bytes $ str "|\n--" boundary "|--\n"
+                full-hex $ str (buffer->hex p1) (buffer->hex png-buf) (buffer->hex p3)
+              match
+                try-parse-cirru-edn-as (str "|buf " full-hex) Buffer
+                (:ok b) b
+                (:err e) (raise e)
+          :schema $ quote $ Fn String String Buffer (-> Buffer)
+          :tags $ #{} :internal
         'main! $ %{} 'CodeEntry
           :doc "|Run the complete calcit.web regression suite across Native and WASI 0.3 command targets."
-          :code $ quote $ defn main! () (run-http-tests!) (run-sse-tests!) (run-upstream-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
+          :code $ quote $ defn main! () (run-http-tests!) (run-multipart-tests!) (run-sse-tests!) (run-upstream-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
           :schema $ quote $ Fn (-> Unit) (:features :io)
         'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for test runner.")
           :code $ quote $ defn reload! () &unit
@@ -2525,6 +3588,93 @@
                   (:err api-err)
                     assert= 415 $ :status api-err
           :schema $ quote $ Fn (-> Unit)
+        'run-multipart-tests! $ %{} 'CodeEntry
+          :doc "|Verify RFC 7578 binary-safe multipart parser, mime-type-for-path, respond-with-etag, rate-limit window helpers, and demo POST /api/upload endpoint."
+          :code $ quote $ defn run-multipart-tests! ()
+            let
+                png-bytes $ &buffer 0x89 0x50 0x4e 0x47 0x00 0xff
+                wire-buf $ build-demo-multipart-body |wasi-bound-01 "|你好 WASI" png-bytes
+                req-ok $ HttpRequest :method (HttpMethod :post) :path |/api/upload :headers
+                  [] $ make-header |Content-Type "|Multipart/Form-Data; boundary=\"wasi-bound-01\""
+                  , :body $ HttpBody :bytes wire-buf
+                req-415 $ HttpRequest :method (HttpMethod :post) :path |/api/upload :headers
+                  [] $ make-header |Content-Type |application/json
+                  , :body $ HttpBody :text |{}
+                req-unclosed $ HttpRequest :method (HttpMethod :post) :path |/api/upload :headers
+                  [] $ make-header |Content-Type "|multipart/form-data; boundary=ub"
+                  , :body $ HttpBody :text "|--ub\nContent-Disposition: form-data; name=\"a\"\n\nhi"
+              assert= (Result :ok |wasi-bound-01) (extract-multipart-boundary "|Multipart/Form-Data; boundary=\"wasi-bound-01\"")
+              assert= |image/png $ mime-type-for-path |sample.png
+              assert= |application/wasm $ mime-type-for-path |/pkg/app.wasm
+              let
+                  etag-miss $ respond-with-etag
+                    HttpRequest :method (HttpMethod :get) :path |/a.js :headers ([]) :body $ HttpBody :empty
+                    , |v1 "|text/javascript; charset=utf-8" (HttpBody :text |1;) ([])
+                  etag-hit $ respond-with-etag
+                    HttpRequest :method (HttpMethod :get) :path |/a.js :headers
+                      [] $ make-header |If-None-Match "|\"v1\""
+                      , :body $ HttpBody :empty
+                    , |v1 "|text/javascript; charset=utf-8" (HttpBody :text |1;) ([])
+                  rl-1 $ check-rate-limit-window None 1000 5000 $ assert-type 1 UInt32
+                  rl-2 $ check-rate-limit-window
+                    Some $ :next-window rl-1
+                    , 1200 5000 $ assert-type 1 UInt32
+                assert= 200 $ :status etag-miss
+                assert= 304 $ :status etag-hit
+                assert= true $ :allowed rl-1
+                assert= false $ :allowed rl-2
+                assert= 4 $ .len $ rate-limit-headers rl-2
+                assert= 429 $ :status $ too-many-requests "|slow down"
+              match
+                read-multipart-body req-ok 4096 $ assert-type 8 UInt32
+                (:err _)
+                  raise "|expected multipart request to parse in WASI/Native test"
+                (:ok parts)
+                  do
+                    assert= 2 $ .len parts
+                    match (find-part parts |title)
+                      (:none) (raise "|missing title part")
+                      (:some tp)
+                        assert= (Result :ok "|你好 WASI") (part-text tp)
+                    let
+                        files $ find-parts parts |file
+                      assert= 1 $ .len files
+                      match (.get files 0)
+                        (:none) (raise "|missing file part")
+                        (:some fp)
+                          do
+                            assert= (Some |sample.png) (:filename fp)
+                            assert= png-bytes $ :data fp
+              match
+                read-multipart-body req-ok 20 $ assert-type 8 UInt32
+                (:ok _) (raise "|expected 413 on oversized multipart body")
+                (:err err)
+                  assert= 413 $ :status err
+              match
+                read-multipart-body req-ok 4096 $ assert-type 1 UInt32
+                (:ok _) (raise "|expected 400 on max-parts exceeded")
+                (:err err)
+                  assert= 400 $ :status err
+              match
+                read-multipart-body req-415 4096 $ assert-type 8 UInt32
+                (:ok _) (raise "|expected 415 on wrong Content-Type")
+                (:err err)
+                  assert= 415 $ :status err
+              match
+                read-multipart-body req-unclosed 4096 $ assert-type 8 UInt32
+                (:ok _) (raise "|expected 400 on missing closing boundary")
+                (:err err)
+                  assert= 400 $ :status err
+              let
+                  demo-up-resp $ unwrap-demo! req-ok
+                  demo-up-body $ resp-body-string demo-up-resp
+                  demo-415-resp $ unwrap-demo! req-415
+                assert= 200 $ :status demo-up-resp
+                assert= true $ .includes? demo-up-body "|\"hex\":\"89504e4700ff\""
+                assert= true $ .includes? demo-up-body "|\"detected_mime\":\"image/png\""
+                assert= true $ .includes? demo-up-body "|\"title\":\"你好 WASI\""
+                assert= 415 $ :status demo-415-resp
+          :schema $ quote $ Fn (-> Unit) (:features :io)
         'run-router-and-demo-tests! $ %{} 'CodeEntry
           :doc "|Verify router matching, 405 Allow, 404, CORS preflight, JWT/Cookie/Role/Cron middlewares, and demo service."
           :code $ quote $ defn run-router-and-demo-tests! ()
@@ -2712,8 +3862,9 @@
           :tags $ #{} :internal
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.test $ :require
-          calcit.web.http :refer $ ApiError CookieSpec PageParams SameSite bad-gateway bad-request clear-cookie-header created-json default-session-cookie-spec error-response etag-matches? forbidden gateway-timeout header headers-named html-response internal-error json-response make-header method-not-allowed no-content-response not-found not-modified-response ok-json parse-cookies parse-page-params parse-query payload-too-large percent-decode-utf8 query-first query-int read-body-text read-form-body read-json-body set-cookie-header split-raw-path text-response unauthorized unprocessable unsupported-media-type with-error-request-id with-header with-headers
+          calcit.web.http :refer $ ApiError CookieSpec PageParams RateLimitDecision RateLimitWindow SameSite bad-gateway bad-request check-rate-limit-window clear-cookie-header created-json default-session-cookie-spec error-response etag-matches? forbidden gateway-timeout header headers-named html-response internal-error json-response make-header method-not-allowed mime-type-for-path no-content-response not-found not-modified-response ok-json parse-cookies parse-page-params parse-query payload-too-large percent-decode-utf8 query-first query-int rate-limit-headers read-body-text read-form-body read-json-body respond-with-etag set-cookie-header split-raw-path text-response too-many-requests unauthorized unprocessable unsupported-media-type with-error-request-id with-header with-headers
           calcit.web.auth :refer $ AuthPrincipal base64url->buffer buffer->base64url buffer->hex derive-ed25519-public-key hash-password hash-password-with-salt hex->buffer open-session seal-session seal-session-with-nonce sign-jwt-eddsa sign-jwt-hs256 verify-jwt-eddsa verify-jwt-hs256 verify-password verify-shared-secret
+          calcit.web.multipart :refer $ MultipartPart extract-multipart-boundary find-part find-parts parse-multipart-bytes part-text read-multipart-body
           calcit.web.router :refer $ CorsConfig Route WebContext apply-middlewares bearer-jwt-hs256-middleware bearer-or-cookie-auth-middleware cookie-session-middleware cors-middleware cron-secret-middleware default-cors-config match-route-pattern require-role-middleware route-param router-handler security-headers-middleware serve-http wrap-route wrap-routes
           calcit.web.sse :refer $ SseEvent format-sse-comment format-sse-frame sse-data sse-event sse-headers sse-named
           calcit.web.upstream :refer $ UpstreamConfig UpstreamErr UpstreamHeader UpstreamMethod UpstreamResp default-upstream-config format-upstream-error make-upstream-header upstream-err->api-error upstream-resp-header upstream-resp-json upstream-resp-ok? upstream-resp-text with-upstream-bearer with-upstream-limits
