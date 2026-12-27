@@ -3413,19 +3413,27 @@
           :schema $ quote $ Fn (List String) (-> CorsConfig)
         'emit-access-log! $ %{} 'CodeEntry
           :doc "|Emit a single-line structured JSON HTTP access log to stderr."
-          :code $ quote $ defn emit-access-log! (request-id method path status latency-ms)
+          :code $ quote $ defn emit-access-log! (request-id host method path status latency-ms)
             let
                 clamped-ms $ if (< latency-ms 0) 0 latency-ms
+                app-name $ host->app-name host
+                lvl $ cond
+                    >= status 500
+                    , |error
+                  (>= status 400) |warn
+                  true |info
                 log-doc $ JsonValue :object $ {}
-                  |level $ JsonValue :string |info
+                  |level $ JsonValue :string lvl
                   |msg $ JsonValue :string |http_access
+                  |app $ JsonValue :string app-name
+                  |host $ JsonValue :string host
                   |request_id $ JsonValue :string request-id
                   |method $ JsonValue :string $ method->string method
                   |path $ JsonValue :string path
                   |status $ JsonValue :number status
                   |latency_ms $ JsonValue :number clamped-ms
               eprintln $ .to-json log-doc
-          :schema $ quote $ Fn String HttpMethod String Number Number (-> Unit) (:features :io)
+          :schema $ quote $ Fn String String HttpMethod String Number Number (-> Unit) (:features :io)
           :tags $ #{} :internal
         'extract-bearer-token $ %{} 'CodeEntry
           :doc "|Extract Bearer token from Authorization request header (case-insensitive scheme)."
@@ -3461,6 +3469,27 @@
           :schema $ quote $ Fn (List Route) Number Number HttpMethod String
             -> $ Option RouteMatch
           :tags $ #{} :internal
+        'host->app-name $ %{} 'CodeEntry
+          :doc "|Derive short app label from normalized hostname (e.g. timegrass.topix.im -> timegrass)."
+          :code $ quote $ defn host->app-name (host)
+            if (.empty? host) |unknown $ let
+                first-label $ .unwrap-or
+                  .get (.split host |.) 0
+                  , |
+              if (.empty? first-label) |unknown first-label
+          :schema $ quote $ Fn String (-> String)
+          :tags $ #{} :internal
+          :tests $ [] $ %{} 'TestEntry (:name |host-and-app-extraction)
+            :code $ quote $ do
+              assert= |timegrass $ calcit.web.router/host->app-name |timegrass.topix.im
+              assert= |file-paste $ calcit.web.router/host->app-name |file-paste.topix.im
+              assert= |s1 $ calcit.web.router/host->app-name |s1.tiye.me
+              assert= |unknown $ calcit.web.router/host->app-name |
+              let
+                  req $ HttpRequest :method (HttpMethod :get) :path |/api/tasks :headers
+                    [] $ calcit.web.http/make-header |Host |TimeGrass.Topix.IM:443
+                    , :body $ HttpBody :empty
+                assert= |timegrass.topix.im $ calcit.web.router/resolve-request-host req
         'join-strings $ %{} 'CodeEntry (:doc "|Join a List<String> using sep.")
           :code $ quote $ defn join-strings (xs sep)
             join-strings-loop xs sep 0 (.len xs) |
@@ -3588,6 +3617,27 @@
                     , None
           :schema $ quote $ Fn CorsConfig HttpRequest Bool
             -> $ Option String
+          :tags $ #{} :internal
+        'resolve-request-host $ %{} 'CodeEntry
+          :doc "|Extract normalized lowercase hostname (without port) from X-Forwarded-Host or Host header."
+          :code $ quote $ defn resolve-request-host (req)
+            let
+                raw-opt $ match (header req |x-forwarded-host)
+                  (:some v) (Some v)
+                  (:none) (header req |host)
+              match raw-opt
+                (:none) |
+                (:some raw)
+                  let
+                      first-comma $ .unwrap-or
+                        .get (.split raw |,) 0
+                        , |
+                      trimmed $ .trim first-comma "| "
+                      no-port $ .unwrap-or
+                        .get (.split trimmed |:) 0
+                        , |
+                    ascii-lower no-port
+          :schema $ quote $ Fn HttpRequest (-> String)
           :tags $ #{} :internal
         'resolve-request-id! $ %{} 'CodeEntry
           :doc "|Propagate a validated X-Request-Id header or generate 16 random bytes (32 hex chars)."
@@ -3723,6 +3773,7 @@
             let
                 t0 $ monotonic-time-ms
                 req-id $ resolve-request-id! req
+                req-host $ resolve-request-host req
                 raw-split $ split-raw-path $ :path req
                 clean-path $ .unwrap-or (.get raw-split 0) |/
                 raw-query $ .unwrap-or (.get raw-split 1) |
@@ -3734,7 +3785,7 @@
                         , req-id
                       resp $ with-header (error-response err) |X-Request-Id req-id
                       dt $ - (monotonic-time-ms) t0
-                    emit-access-log! req-id (:method req) clean-path (:status resp) dt
+                    emit-access-log! req-id req-host (:method req) clean-path (:status resp) dt
                     Result :ok resp
                 (:ok query-map)
                   let
@@ -3743,7 +3794,7 @@
                       raw-resp $ pipeline ctx
                       final-resp $ with-header raw-resp |X-Request-Id req-id
                       dt $ - (monotonic-time-ms) t0
-                    emit-access-log! req-id (:method req) clean-path (:status final-resp) dt
+                    emit-access-log! req-id req-host (:method req) clean-path (:status final-resp) dt
                     Result :ok final-resp
           :schema $ quote $ Fn
             List $ Fn WebContext
