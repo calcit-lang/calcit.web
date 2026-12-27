@@ -1108,6 +1108,251 @@
           :code $ quote $ defn internal-error (message)
             ApiError :status (assert-type 500 UInt16) :code |internal_error :message message :request-id None
           :schema $ quote $ Fn String (-> ApiError)
+        'json-opt-array $ %{} 'CodeEntry
+          :doc "|Extract an optional array (List<JsonValue>) field from a JSON object map, returning [] when absent or null, or 400 bad_request ApiError on wrong type."
+          :code $ quote $ defn json-opt-array (obj key)
+            match (.get obj key)
+              (:none)
+                Result :ok $ []
+              (:some v)
+                match v
+                  (:null)
+                    Result :ok $ []
+                  (:array xs) (Result :ok xs)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be an array")
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Result (List JsonValue) ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |present-absent-null-and-wrong-type)
+            :code $ quote $ let
+                items $ [] $ JsonValue :string |x
+                obj $ {}
+                  |tags $ JsonValue :array items
+                  |empty $ JsonValue :null
+                  |bad $ JsonValue :number 9
+              assert= (Result :ok items) (calcit.web.http/json-opt-array obj |tags)
+              assert=
+                Result :ok $ []
+                calcit.web.http/json-opt-array obj |missing
+              assert=
+                Result :ok $ []
+                calcit.web.http/json-opt-array obj |empty
+              match (calcit.web.http/json-opt-array obj |bad)
+                (:ok _) (raise "|expected err for number")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-opt-bool $ %{} 'CodeEntry
+          :doc "|Extract an optional Bool field from a JSON object map, returning default-val when absent or null, or 400 bad_request ApiError on wrong type."
+          :code $ quote $ defn json-opt-bool (obj key default-val)
+            match (.get obj key)
+              (:none) (Result :ok default-val)
+              (:some v)
+                match v
+                  (:null) (Result :ok default-val)
+                  (:bool b) (Result :ok b)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be a boolean")
+          :schema $ quote $ Fn (Map String JsonValue) String Bool
+            -> $ Result Bool ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |present-absent-null-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |active $ JsonValue :bool false
+                  |empty $ JsonValue :null
+                  |text $ JsonValue :string |true
+              assert= (Result :ok false) (calcit.web.http/json-opt-bool obj |active true)
+              assert= (Result :ok true) (calcit.web.http/json-opt-bool obj |missing true)
+              assert= (Result :ok true) (calcit.web.http/json-opt-bool obj |empty true)
+              match (calcit.web.http/json-opt-bool obj |text true)
+                (:ok _) (raise "|expected err for string")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-opt-int $ %{} 'CodeEntry
+          :doc "|Extract an optional finite safe-integer Number field from a JSON object map, returning default-val when absent or null, or 400 bad_request ApiError on wrong type."
+          :code $ quote $ defn json-opt-int (obj key default-val)
+            match (.get obj key)
+              (:none) (Result :ok default-val)
+              (:some v)
+                match v
+                  (:null) (Result :ok default-val)
+                  (:number n)
+                    if
+                      and
+                        = n $ floor n
+                        <= n 9007199254740991
+                        >= n -9007199254740991
+                      Result :ok n
+                      Result :err $ bad-request $ str "|field '" key "|' must be an integer"
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be an integer")
+          :schema $ quote $ Fn (Map String JsonValue) String Number
+            -> $ Result Number ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |present-absent-null-float-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |limit $ JsonValue :number 25
+                  |empty $ JsonValue :null
+                  |bad $ JsonValue :number 1.25
+              assert= (Result :ok 25) (calcit.web.http/json-opt-int obj |limit 10)
+              assert= (Result :ok 10) (calcit.web.http/json-opt-int obj |missing 10)
+              assert= (Result :ok 10) (calcit.web.http/json-opt-int obj |empty 10)
+              match (calcit.web.http/json-opt-int obj |bad 10)
+                (:ok _) (raise "|expected err for float")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-opt-str $ %{} 'CodeEntry
+          :doc "|Extract an optional String field from a JSON object map, returning default-val when absent or null, or 400 bad_request ApiError on wrong type."
+          :code $ quote $ defn json-opt-str (obj key default-val)
+            match (.get obj key)
+              (:none) (Result :ok default-val)
+              (:some v)
+                match v
+                  (:null) (Result :ok default-val)
+                  (:string s) (Result :ok s)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be a string")
+          :schema $ quote $ Fn (Map String JsonValue) String String
+            -> $ Result String ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |present-absent-null-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |name $ JsonValue :string |Ada
+                  |nick $ JsonValue :null
+                  |flag $ JsonValue :bool true
+              assert= (Result :ok |Ada) (calcit.web.http/json-opt-str obj |name |anon)
+              assert= (Result :ok |anon) (calcit.web.http/json-opt-str obj |missing |anon)
+              assert= (Result :ok |anon) (calcit.web.http/json-opt-str obj |nick |anon)
+              match (calcit.web.http/json-opt-str obj |flag |anon)
+                (:ok _) (raise "|expected err for bool")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-req-array $ %{} 'CodeEntry
+          :doc "|Extract a required array (List<JsonValue>) field from a JSON object map, returning 400 bad_request ApiError if missing or not an array."
+          :code $ quote $ defn json-req-array (obj key)
+            match (.get obj key)
+              (:none)
+                Result :err $ bad-request $ str "|missing required array field '" key |'
+              (:some v)
+                match v
+                  (:array xs) (Result :ok xs)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be an array")
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Result (List JsonValue) ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |array-missing-and-wrong-type)
+            :code $ quote $ let
+                items $ [] (JsonValue :string |a) (JsonValue :number 2)
+                obj $ {}
+                  |tags $ JsonValue :array items
+                  |single $ JsonValue :string |a
+              assert= (Result :ok items) (calcit.web.http/json-req-array obj |tags)
+              match (calcit.web.http/json-req-array obj |missing)
+                (:ok _) (raise "|expected err for missing")
+                (:err err)
+                  assert= 400 $ :status err
+              match (calcit.web.http/json-req-array obj |single)
+                (:ok _) (raise "|expected err for string")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-req-bool $ %{} 'CodeEntry
+          :doc "|Extract a required Bool field from a JSON object map, returning 400 bad_request ApiError if missing or not a boolean."
+          :code $ quote $ defn json-req-bool (obj key)
+            match (.get obj key)
+              (:none)
+                Result :err $ bad-request $ str "|missing required boolean field '" key |'
+              (:some v)
+                match v
+                  (:bool b) (Result :ok b)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be a boolean")
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Result Bool ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |bool-missing-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |active $ JsonValue :bool true
+                  |num $ JsonValue :number 1
+              assert= (Result :ok true) (calcit.web.http/json-req-bool obj |active)
+              match (calcit.web.http/json-req-bool obj |missing)
+                (:ok _) (raise "|expected err for missing")
+                (:err err)
+                  assert= 400 $ :status err
+              match (calcit.web.http/json-req-bool obj |num)
+                (:ok _) (raise "|expected err for number")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-req-int $ %{} 'CodeEntry
+          :doc "|Extract a required finite safe-integer Number field from a JSON object map, returning 400 bad_request ApiError if missing or not an integer."
+          :code $ quote $ defn json-req-int (obj key)
+            match (.get obj key)
+              (:none)
+                Result :err $ bad-request $ str "|missing required integer field '" key |'
+              (:some v)
+                match v
+                  (:number n)
+                    if
+                      and
+                        = n $ floor n
+                        <= n 9007199254740991
+                        >= n -9007199254740991
+                      Result :ok n
+                      Result :err $ bad-request $ str "|field '" key "|' must be an integer"
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be an integer")
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Result Number ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |integer-float-missing-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |count $ JsonValue :number 42
+                  |neg $ JsonValue :number -7
+                  |ratio $ JsonValue :number 3.5
+                  |label $ JsonValue :string |42
+              assert= (Result :ok 42) (calcit.web.http/json-req-int obj |count)
+              assert= (Result :ok -7) (calcit.web.http/json-req-int obj |neg)
+              match (calcit.web.http/json-req-int obj |ratio)
+                (:ok _) (raise "|expected err for float")
+                (:err err)
+                  assert= 400 $ :status err
+              match (calcit.web.http/json-req-int obj |label)
+                (:ok _) (raise "|expected err for string")
+                (:err err)
+                  assert= 400 $ :status err
+              match (calcit.web.http/json-req-int obj |missing)
+                (:ok _) (raise "|expected err for missing")
+                (:err err)
+                  assert= 400 $ :status err
+            :tags $ #{} :pure
+        'json-req-str $ %{} 'CodeEntry
+          :doc "|Extract a required String field from a JSON object map, returning 400 bad_request ApiError if missing or not a string."
+          :code $ quote $ defn json-req-str (obj key)
+            match (.get obj key)
+              (:none)
+                Result :err $ bad-request $ str "|missing required string field '" key |'
+              (:some v)
+                match v
+                  (:string s) (Result :ok s)
+                  _ $ Result :err $ bad-request (str "|field '" key "|' must be a string")
+          :schema $ quote $ Fn (Map String JsonValue) String
+            -> $ Result String ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |string-missing-and-wrong-type)
+            :code $ quote $ let
+                obj $ {}
+                  |name $ JsonValue :string |Ada
+                  |age $ JsonValue :number 36
+              assert= (Result :ok |Ada) (calcit.web.http/json-req-str obj |name)
+              match (calcit.web.http/json-req-str obj |missing)
+                (:ok _) (raise "|expected err for missing")
+                (:err err)
+                  do
+                    assert= 400 $ :status err
+                    assert= true $ .includes? (:message err) |missing
+              match (calcit.web.http/json-req-str obj |age)
+                (:ok _) (raise "|expected err for number")
+                (:err err)
+                  do
+                    assert= 400 $ :status err
+                    assert= true $ .includes? (:message err) |age
+            :tags $ #{} :pure
         'json-response $ %{} 'CodeEntry
           :doc "|Build a UTF-8 JSON HttpResponse with the given UInt16 status code."
           :code $ quote $ defn json-response (status payload)
@@ -1120,6 +1365,30 @@
           :code $ quote $ defn make-header (name value)
             HttpHeader :name (sanitize-header-value name) :value $ sanitize-header-value value
           :schema $ quote $ Fn String String (-> HttpHeader)
+        'map-err->api-error $ %{} 'CodeEntry
+          :doc "|Map a Result<T, E> error payload into ApiError via to-err so downstream calls compose cleanly inside let?."
+          :code $ quote $ defn map-err->api-error (res to-err)
+            match res
+              (:ok v) (Result :ok v)
+              (:err e)
+                Result :err $ to-err e
+          :schema $ quote $ Fn (Result T E)
+            Fn E $ -> ApiError
+            -> $ Result T ApiError
+            :generics T E
+          :tests $ [] $ %{} 'TestEntry (:name |ok-and-mapped-err)
+            :code $ quote $ do
+              let
+                  ok-res $ assert-type (Result :ok 7) (Result Number String)
+                  err-res $ assert-type (Result :err "|db timeout") (Result Number String)
+                assert= (Result :ok 7) (calcit.web.http/map-err->api-error ok-res calcit.web.http/internal-error)
+                match (calcit.web.http/map-err->api-error err-res calcit.web.http/internal-error)
+                  (:ok _) (raise "|expected err")
+                  (:err err)
+                    do
+                      assert= 500 $ :status err
+                      assert= "|db timeout" $ :message err
+            :tags $ #{} :pure
         'method-not-allowed $ %{} 'CodeEntry (:doc "|Construct a 405 method_not_allowed ApiError.")
           :code $ quote $ defn method-not-allowed (message)
             ApiError :status (assert-type 405 UInt16) :code |method_not_allowed :message message :request-id None
@@ -1210,6 +1479,98 @@
           :code $ quote $ defn ok-json (payload)
             json-response (assert-type 200 UInt16) payload
           :schema $ quote $ Fn JsonValue (-> HttpResponse)
+        'option-or-err $ %{} 'CodeEntry
+          :doc "|Convert Option<T> into Result<T, ApiError>, returning err when None."
+          :code $ quote $ defn option-or-err (opt err)
+            match opt
+              (:some v) (Result :ok v)
+              (:none) (Result :err err)
+          :schema $ quote $ Fn (Option T) ApiError
+            -> $ Result T ApiError
+            :generics T
+          :tests $ [] $ %{} 'TestEntry (:name |some-and-none)
+            :code $ quote $ do
+              assert= (Result :ok |abc)
+                calcit.web.http/option-or-err (Some |abc) (calcit.web.http/bad-request |missing)
+              let
+                  none-str $ assert-type None $ Option String
+                match
+                  calcit.web.http/option-or-err none-str $ calcit.web.http/forbidden |denied
+                  (:ok _) (raise "|expected err")
+                  (:err err)
+                    do
+                      assert= 403 $ :status err
+                      assert= |denied $ :message err
+            :tags $ #{} :pure
+        'or-bad-request $ %{} 'CodeEntry
+          :doc "|Convert Result<T, String> into Result<T, ApiError> using 400 bad_request on error."
+          :code $ quote $ defn or-bad-request (res)
+            match res
+              (:ok v) (Result :ok v)
+              (:err msg)
+                Result :err $ bad-request msg
+          :schema $ quote $ Fn (Result T String)
+            -> $ Result T ApiError
+            :generics T
+          :tests $ [] $ %{} 'TestEntry (:name |ok-and-400)
+            :code $ quote $ do
+              let
+                  ok-res $ assert-type (Result :ok |yes) (Result String String)
+                  err-res $ assert-type (Result :err "|bad input") (Result String String)
+                assert= (Result :ok |yes) (calcit.web.http/or-bad-request ok-res)
+                match (calcit.web.http/or-bad-request err-res)
+                  (:ok _) (raise "|expected err")
+                  (:err err)
+                    do
+                      assert= 400 $ :status err
+                      assert= "|bad input" $ :message err
+            :tags $ #{} :pure
+        'or-internal-error $ %{} 'CodeEntry
+          :doc "|Convert Result<T, String> into Result<T, ApiError> using 500 internal_error on error."
+          :code $ quote $ defn or-internal-error (res)
+            match res
+              (:ok v) (Result :ok v)
+              (:err msg)
+                Result :err $ internal-error msg
+          :schema $ quote $ Fn (Result T String)
+            -> $ Result T ApiError
+            :generics T
+          :tests $ [] $ %{} 'TestEntry (:name |ok-and-500)
+            :code $ quote $ do
+              let
+                  ok-res $ assert-type (Result :ok 1) (Result Number String)
+                  err-res $ assert-type (Result :err |boom) (Result Number String)
+                assert= (Result :ok 1) (calcit.web.http/or-internal-error ok-res)
+                match (calcit.web.http/or-internal-error err-res)
+                  (:ok _) (raise "|expected err")
+                  (:err err)
+                    do
+                      assert= 500 $ :status err
+                      assert= |boom $ :message err
+            :tags $ #{} :pure
+        'or-not-found $ %{} 'CodeEntry
+          :doc "|Convert Option<T> into Result<T, ApiError> using 404 not_found with msg when None."
+          :code $ quote $ defn or-not-found (opt msg)
+            match opt
+              (:some v) (Result :ok v)
+              (:none)
+                Result :err $ not-found msg
+          :schema $ quote $ Fn (Option T) String
+            -> $ Result T ApiError
+            :generics T
+          :tests $ [] $ %{} 'TestEntry (:name |some-and-404)
+            :code $ quote $ do
+              assert= (Result :ok |item-1)
+                calcit.web.http/or-not-found (Some |item-1) |missing
+              let
+                  none-str $ assert-type None $ Option String
+                match (calcit.web.http/or-not-found none-str "|item not found")
+                  (:ok _) (raise "|expected err")
+                  (:err err)
+                    do
+                      assert= 404 $ :status err
+                      assert= "|item not found" $ :message err
+            :tags $ #{} :pure
         'parse-cookies $ %{} 'CodeEntry
           :doc "|Parse RFC 6265 Cookie request headers into Map<String, String> (first cookie match wins per RFC 6265 §5.4)."
           :code $ quote $ defn parse-cookies (req)
@@ -1580,6 +1941,28 @@
                       Result :err $ bad-request $ str "|invalid JSON body: " msg
           :schema $ quote $ Fn HttpRequest Number
             -> $ Result JsonValue ApiError
+        'require-json-object $ %{} 'CodeEntry
+          :doc "|Require JsonValue to be a :object variant, returning Map<String, JsonValue> or a 400 bad_request ApiError."
+          :code $ quote $ defn require-json-object (doc)
+            match doc
+              (:object obj) (Result :ok obj)
+              _ $ Result :err $ bad-request "|expected JSON object"
+          :schema $ quote $ Fn JsonValue
+            -> $ Result (Map String JsonValue) ApiError
+          :tests $ [] $ %{} 'TestEntry (:name |object-and-non-object)
+            :code $ quote $ do
+              let
+                  obj $ {} $ |k (JsonValue :string |v)
+                assert= (Result :ok obj)
+                  calcit.web.http/require-json-object $ JsonValue :object obj
+              match
+                calcit.web.http/require-json-object $ JsonValue :array $ []
+                (:ok _) (raise "|expected err for array")
+                (:err err)
+                  do
+                    assert= 400 $ :status err
+                    assert= |bad_request $ :code err
+            :tags $ #{} :pure
         'respond-with-etag $ %{} 'CodeEntry
           :doc "|Build a conditional ETag response: returns 304 Not Modified with ETag + extra-headers and empty body when If-None-Match matches etag-token, or 200 OK with Content-Type, ETag, extra-headers, and body otherwise."
           :code $ quote $ defn respond-with-etag (req etag-token content-type body extra-headers)
@@ -2620,6 +3003,63 @@
                 , r3 $ with-header r3 |Access-Control-Expose-Headers $ join-strings (:exposed-headers cfg) "|, "
           :schema $ quote $ Fn HttpResponse CorsConfig String (-> HttpResponse)
           :tags $ #{} :internal
+        'authed-handler $ %{} 'CodeEntry
+          :doc "|Adapt an authenticated WebContext + AuthPrincipal -> Result<HttpResponse, ApiError> handler into a Route handler, returning 401 unauthorized if :principal is missing and rendering (:err api-err) via error-response with :request-id attached."
+          :code $ quote $ defn authed-handler (f)
+            fn (ctx)
+              fn-type $ Fn WebContext (-> HttpResponse) (:features :io)
+              match (:principal ctx)
+                (:none) (unauthorized-bearer-response ctx "|authentication required")
+                (:some principal)
+                  match (f ctx principal)
+                    (:ok resp) resp
+                    (:err api-err)
+                      error-response $ with-error-request-id api-err $ :request-id ctx
+          :schema $ quote $ Fn
+            Fn WebContext AuthPrincipal
+              -> $ Result HttpResponse calcit.web.http/ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tests $ [] $ %{} 'TestEntry (:name |missing-principal-ok-and-err)
+            :code $ quote $ let
+                handler $ calcit.web.router/authed-handler $ fn (ctx principal)
+                  fn-type $ Fn WebContext AuthPrincipal
+                    -> $ Result HttpResponse calcit.web.http/ApiError
+                    :features :io
+                  let?
+                      item-id $ calcit.web.http/or-not-found (calcit.web.router/route-param ctx |id) "|item not found"
+                    Result :ok $ calcit.web.http/ok-json $ JsonValue :object
+                      {}
+                        |subject $ JsonValue :string $ :subject principal
+                        |id $ JsonValue :string item-id
+                req $ HttpRequest :method (HttpMethod :get) :path |/api/items/42 :headers ([]) :body $ HttpBody :empty
+                unauth-ctx $ calcit.web.router/WebContext :request req :method (HttpMethod :get) :path |/api/items/42 :raw-query | :query ({}) :params
+                  {} $ |id |42
+                  , :request-id |req-401 :principal None
+                unauth-resp $ handler unauth-ctx
+                principal $ calcit.web.auth/AuthPrincipal :subject |ada :roles ([] |user) :issued-at-ms 1000 :expires-at-ms 2000 :session-id |sid-1
+                ok-ctx $ calcit.web.router/WebContext :request req :method (HttpMethod :get) :path |/api/items/42 :raw-query | :query ({}) :params
+                  {} $ |id |42
+                  , :request-id |req-200 :principal $ Some principal
+                ok-resp $ handler ok-ctx
+                miss-ctx $ calcit.web.router/WebContext :request req :method (HttpMethod :get) :path |/api/items :raw-query | :query ({}) :params ({}) :request-id |req-404 :principal $ Some principal
+                miss-resp $ handler miss-ctx
+              assert= 401 $ :status unauth-resp
+              assert= (Some |req-401)
+                .foldl (:headers unauth-resp) None $ fn (acc h)
+                  if
+                    = (:name h) |X-Request-Id
+                    Some $ :value h
+                    , acc
+              assert= 200 $ :status ok-resp
+              assert= 404 $ :status miss-resp
+              assert= (Some |req-404)
+                .foldl (:headers miss-resp) None $ fn (acc h)
+                  if
+                    = (:name h) |X-Request-Id
+                    Some $ :value h
+                    , acc
+            :tags $ #{} :pure
         'bearer-jwt-hs256-middleware $ %{} 'CodeEntry
           :doc "|Middleware verifying Authorization: Bearer <HS256-JWT> against unix-time-ms and populating :principal."
           :code $ quote $ defn bearer-jwt-hs256-middleware (secret)
@@ -2992,6 +3432,50 @@
                   (:err _) |req-fallback-0000000000000000
           :schema $ quote $ Fn HttpRequest (-> String) (:features :io)
           :tags $ #{} :internal
+        'result-handler $ %{} 'CodeEntry
+          :doc "|Adapt a fallible WebContext -> Result<HttpResponse, ApiError> handler into a Route handler, rendering (:err api-err) via error-response with :request-id attached."
+          :code $ quote $ defn result-handler (f)
+            fn (ctx)
+              fn-type $ Fn WebContext (-> HttpResponse) (:features :io)
+              match (f ctx)
+                (:ok resp) resp
+                (:err api-err)
+                  error-response $ with-error-request-id api-err $ :request-id ctx
+          :schema $ quote $ Fn
+            Fn WebContext
+              -> $ Result HttpResponse calcit.web.http/ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tests $ [] $ %{} 'TestEntry (:name |flat-let-q-pipeline-and-request-id)
+            :code $ quote $ let
+                handler $ calcit.web.router/result-handler $ fn (ctx)
+                  fn-type $ Fn WebContext
+                    -> $ Result HttpResponse calcit.web.http/ApiError
+                    :features :io
+                  let?
+                      doc $ calcit.web.http/read-json-body (:request ctx) 4096
+                      obj $ calcit.web.http/require-json-object doc
+                      title $ calcit.web.http/json-req-str obj |title
+                      limit $ calcit.web.http/json-opt-int obj |limit 20
+                    Result :ok $ calcit.web.http/ok-json $ JsonValue :object
+                      {}
+                        |title $ JsonValue :string title
+                        |limit $ JsonValue :number limit
+                ok-req $ HttpRequest :method (HttpMethod :post) :path |/api/items :headers ([]) :body $ HttpBody :text "|{\"title\":\"ship\"}"
+                ok-ctx $ calcit.web.router/WebContext :request ok-req :method (HttpMethod :post) :path |/api/items :raw-query | :query ({}) :params ({}) :request-id |req-ok :principal None
+                ok-resp $ handler ok-ctx
+                bad-req $ HttpRequest :method (HttpMethod :post) :path |/api/items :headers ([]) :body $ HttpBody :text "|{\"limit\":\"oops\"}"
+                bad-ctx $ calcit.web.router/WebContext :request bad-req :method (HttpMethod :post) :path |/api/items :raw-query | :query ({}) :params ({}) :request-id |req-bad :principal None
+                bad-resp $ handler bad-ctx
+              assert= 200 $ :status ok-resp
+              assert= 400 $ :status bad-resp
+              assert= (Some |req-bad)
+                .foldl (:headers bad-resp) None $ fn (acc h)
+                  if
+                    = (:name h) |X-Request-Id
+                    Some $ :value h
+                    , acc
+            :tags $ #{} :pure
         'route-param $ %{} 'CodeEntry
           :doc "|Look up a captured ':param' or '*wildcard' path segment on WebContext."
           :code $ quote $ defn route-param (ctx name)
@@ -3354,7 +3838,7 @@
           :tags $ #{} :internal
         'main! $ %{} 'CodeEntry
           :doc "|Run the complete calcit.web regression suite across Native and WASI 0.3 command targets."
-          :code $ quote $ defn main! () (run-http-tests!) (run-multipart-tests!) (run-sse-tests!) (run-upstream-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
+          :code $ quote $ defn main! () (run-http-tests!) (run-handler-and-json-tests!) (run-multipart-tests!) (run-sse-tests!) (run-upstream-tests!) (run-auth-tests!) (run-router-and-demo-tests!) (println |calcit-web-all-tests-passed!)
           :schema $ quote $ Fn (-> Unit) (:features :io)
         'reload! $ %{} 'CodeEntry (:doc "|No-op reload hook for test runner.")
           :code $ quote $ defn reload! () &unit
@@ -3454,6 +3938,91 @@
             assert= false $ verify-shared-secret | |
             assert= false $ verify-shared-secret | |non-empty
             assert= false $ verify-shared-secret |non-empty |
+          :schema $ quote $ Fn (-> Unit) (:features :io)
+        'run-handler-and-json-tests! $ %{} 'CodeEntry
+          :doc "|Verify result-handler, authed-handler, typed JSON extractors, and Result/Option-to-ApiError mappers across Native and WASI."
+          :code $ quote $ defn run-handler-and-json-tests! ()
+            let
+                raw-obj $ {}
+                  |name $ JsonValue :string |Ada
+                  |count $ JsonValue :number 7
+                  |ratio $ JsonValue :number 2.5
+                  |active $ JsonValue :bool true
+                  |tags $ JsonValue :array $ [] (JsonValue :string |wasi)
+                  |empty $ JsonValue :null
+              assert= (Result :ok raw-obj)
+                calcit.web.http/require-json-object $ JsonValue :object raw-obj
+              assert= true $ .err? $ calcit.web.http/require-json-object (JsonValue :null)
+              assert= (Result :ok |Ada) (calcit.web.http/json-req-str raw-obj |name)
+              assert= (Result :ok |def) (calcit.web.http/json-opt-str raw-obj |empty |def)
+              assert= true $ .err? $ calcit.web.http/json-opt-str raw-obj |count |def
+              assert= (Result :ok 7) (calcit.web.http/json-req-int raw-obj |count)
+              assert= true $ .err? $ calcit.web.http/json-req-int raw-obj |ratio
+              assert= (Result :ok 10) (calcit.web.http/json-opt-int raw-obj |empty 10)
+              assert= (Result :ok true) (calcit.web.http/json-req-bool raw-obj |active)
+              assert= (Result :ok false) (calcit.web.http/json-opt-bool raw-obj |empty false)
+              assert=
+                Result :ok $ [] $ JsonValue :string |wasi
+                calcit.web.http/json-req-array raw-obj |tags
+              assert=
+                Result :ok $ []
+                calcit.web.http/json-opt-array raw-obj |empty
+              let
+                  ok-r $ assert-type (Result :ok 42) (Result Number String)
+                  err-r $ assert-type (Result :err |bad) (Result Number String)
+                  none-s $ assert-type None $ Option String
+                assert= (Result :ok 42) (calcit.web.http/map-err->api-error ok-r internal-error)
+                assert= true $ .err? $ calcit.web.http/map-err->api-error err-r internal-error
+                assert= (Result :ok |x)
+                  calcit.web.http/option-or-err (Some |x) (bad-request |nope)
+                assert= true $ .err? $ calcit.web.http/option-or-err none-s (bad-request |nope)
+                assert= (Result :ok 42) (calcit.web.http/or-bad-request ok-r)
+                assert= true $ .err? $ calcit.web.http/or-bad-request err-r
+                assert= (Result :ok 42) (calcit.web.http/or-internal-error ok-r)
+                assert= true $ .err? $ calcit.web.http/or-internal-error err-r
+                assert= (Result :ok |x)
+                  calcit.web.http/or-not-found (Some |x) |missing
+                assert= true $ .err? $ calcit.web.http/or-not-found none-s |missing
+              let
+                  rh $ calcit.web.router/result-handler $ fn (ctx)
+                    fn-type $ Fn WebContext
+                      -> $ Result HttpResponse ApiError
+                      :features :io
+                    let?
+                        doc $ read-json-body (:request ctx) 4096
+                        obj $ calcit.web.http/require-json-object doc
+                        title $ calcit.web.http/json-req-str obj |title
+                      Result :ok $ ok-json $ JsonValue :object
+                        {} $ |title $ JsonValue :string title
+                  ah $ calcit.web.router/authed-handler $ fn (ctx p)
+                    fn-type $ Fn WebContext AuthPrincipal
+                      -> $ Result HttpResponse ApiError
+                      :features :io
+                    let?
+                        id $ calcit.web.http/or-not-found (route-param ctx |id) "|missing id"
+                      Result :ok $ ok-json $ JsonValue :object
+                        {}
+                          |sub $ JsonValue :string $ :subject p
+                          |id $ JsonValue :string id
+                  req-ok $ HttpRequest :method (HttpMethod :post) :path |/items :headers ([]) :body $ HttpBody :text "|{\"title\":\"ok\"}"
+                  req-bad $ HttpRequest :method (HttpMethod :post) :path |/items :headers ([]) :body $ HttpBody :text |{}
+                  ctx-ok $ WebContext :request req-ok :method (HttpMethod :post) :path |/items :raw-query | :query ({}) :params
+                    {} $ |id |9
+                    , :request-id |wasi-r1 :principal None
+                  ctx-bad $ WebContext :request req-bad :method (HttpMethod :post) :path |/items :raw-query | :query ({}) :params ({}) :request-id |wasi-r2 :principal None
+                  p $ AuthPrincipal :subject |u1 :roles ([] |user) :issued-at-ms 1 :expires-at-ms 2 :session-id |s1
+                  ctx-auth $ struct-with ctx-ok $ :principal (Some p)
+                  r1 $ rh ctx-ok
+                  r2 $ rh ctx-bad
+                  a1 $ ah ctx-ok
+                  a2 $ ah ctx-auth
+                assert= 200 $ :status r1
+                assert= 400 $ :status r2
+                assert= (Some |wasi-r2) (resp-header r2 |X-Request-Id)
+                assert= 401 $ :status a1
+                assert= (Some |wasi-r1) (resp-header a1 |X-Request-Id)
+                assert= 200 $ :status a2
+                println |handler-and-json-tests-ok
           :schema $ quote $ Fn (-> Unit) (:features :io)
         'run-http-tests! $ %{} 'CodeEntry
           :doc "|Verify calcit.web.http headers, percent-UTF-8 query, pagination, cookies, ETags, errors, and bounded JSON/form body readers."
