@@ -93,6 +93,42 @@
           :schema $ quote $ Fn (List JsonValue) Number Number (List String)
             -> $ Result (List String) String
           :tags $ #{} :internal
+        'decode-qr-login-payload $ %{} 'CodeEntry
+          :doc "|Strictly decode and validate QR login payload claims from JsonValue and check now-ms <= exp."
+          :code $ quote $ defn decode-qr-login-payload (doc now-ms)
+            match doc
+              (:object obj)
+                match (.get obj |p)
+                  (:some p-jv)
+                    match p-jv
+                      (:string purpose)
+                        if
+                          not $ = purpose |qr_login
+                          Result :err "|invalid QR login token purpose"
+                          match (.get obj |u)
+                            (:some u-jv)
+                              match u-jv
+                                (:string username)
+                                  if (.empty? username)
+                                    Result :err "|invalid QR login token username: cannot be empty"
+                                    match (.get obj |exp)
+                                      (:some exp-jv)
+                                        match exp-jv
+                                          (:number exp)
+                                            if
+                                              not $ finite-timestamp? exp
+                                              Result :err "|invalid QR login token expiration"
+                                              if (<= now-ms exp) (Result :ok username) (Result :err "|QR login token has expired")
+                                          _ $ Result :err "|invalid QR login token expiration: expected number"
+                                      (:none) (Result :err "|missing 'exp' claim in QR login token")
+                                _ $ Result :err "|invalid QR login token username: expected string"
+                            (:none) (Result :err "|missing 'u' claim in QR login token")
+                      _ $ Result :err "|invalid QR login token purpose: expected string"
+                  (:none) (Result :err "|missing 'p' claim in QR login token")
+              _ $ Result :err "|expected JSON object for QR login token payload"
+          :schema $ quote $ Fn JsonValue Number
+            -> $ Result String String
+          :tags $ #{} :internal
         'derive-ed25519-public-key $ %{} 'CodeEntry
           :doc "|Derive 32-byte Ed25519 verifying public key from a 32-byte Ed25519 secret seed."
           :code $ quote $ defn derive-ed25519-public-key (seed32) (ed25519-public-key seed32)
@@ -141,6 +177,62 @@
                   try-parse-cirru-edn-as (str "|buf " hex-str) Buffer
           :schema $ quote $ Fn String
             -> $ Result Buffer String
+        'issue-qr-login-token $ %{} 'CodeEntry
+          :doc "|Encrypt a short-lived QR login token for username as <b64url(nonce12)>.<b64url(ciphertext)> using ChaCha20-Poly1305 with QR login AAD."
+          :code $ quote $ defn issue-qr-login-token (key32 username now-ms ttl-ms)
+            cond
+                not $ = (.len key32) 32
+                Result :err "|ChaCha20-Poly1305 QR login key must be 32 bytes"
+              (.empty? username) (Result :err "|QR login username cannot be empty")
+              (not (finite-timestamp? now-ms))
+                Result :err "|invalid QR login now-ms timestamp"
+              (not (and (finite-timestamp? ttl-ms) (> ttl-ms 0) (<= ttl-ms 600000)))
+                Result :err "|QR login ttl-ms must be between 1 and 600000"
+              (not (finite-timestamp? (+ now-ms ttl-ms)))
+                Result :err "|invalid QR login expiration timestamp"
+              true $ match (&secure-random-bytes Result 12 "|secure-random-bytes failed")
+                (:err msg) (Result :err msg)
+                (:ok nonce12)
+                  let
+                      payload $ JsonValue :object $ {}
+                        |u $ JsonValue :string username
+                        |p $ JsonValue :string |qr_login
+                        |exp $ JsonValue :number $ + now-ms ttl-ms
+                      plaintext $ .to-utf8-bytes $ .to-json payload
+                      aad $ .to-utf8-bytes |calcit.web.qr_login
+                    match (chacha20-poly1305-seal key32 nonce12 aad plaintext)
+                      (:err msg) (Result :err msg)
+                      (:ok ciphertext)
+                        Result :ok $ str (buffer->base64url nonce12) |. $ buffer->base64url ciphertext
+          :schema $ quote $ Fn Buffer String Number Number
+            -> $ Result String String
+            :features :io
+          :tests $ []
+            %{} 'TestEntry (:name |qr-login-issue-validation)
+              :code $ quote $ let
+                  key32 $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  short-key $ .to-utf8-bytes |too-short
+                assert= true $ .err? $ calcit.web.auth/issue-qr-login-token short-key |alice 1000 120000
+                assert= true $ .err? $ calcit.web.auth/issue-qr-login-token key32 | 1000 120000
+                assert= true $ .err? $ calcit.web.auth/issue-qr-login-token key32 |alice 1000 0
+                assert= true $ .err? $ calcit.web.auth/issue-qr-login-token key32 |alice 1000 -1
+                assert= true $ .err? $ calcit.web.auth/issue-qr-login-token key32 |alice 1000 600001
+              :tags $ #{} :pure
+            %{} 'TestEntry (:name |qr-login-issue-and-roundtrip)
+              :code $ quote $ let
+                  key32 $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                match (calcit.web.auth/issue-qr-login-token key32 |alice 1700000000000 120000)
+                  (:err e) (raise e)
+                  (:ok tok)
+                    do
+                      assert= 2 $ .len $ .split tok |.
+                      assert= false $ .includes? tok |+
+                      assert= false $ .includes? tok |/
+                      assert= false $ .includes? tok |=
+                      assert= (Result :ok |alice) (calcit.web.auth/verify-qr-login-token key32 tok 1700000000000)
+                      assert= (Result :ok |alice) (calcit.web.auth/verify-qr-login-token key32 tok 1700000120000)
+                      assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 tok 1700000120001
+              :tags $ #{} :crypto
         'json->principal $ %{} 'CodeEntry
           :doc "|Strictly decode AuthPrincipal claims from JsonValue."
           :code $ quote $ defn json->principal (doc)
@@ -452,6 +544,87 @@
             argon2id-verify (.to-utf8-bytes password) phc-hash
           :schema $ quote $ Fn String String
             -> $ Result Bool String
+        'verify-qr-login-token $ %{} 'CodeEntry
+          :doc "|Decrypt and verify a short-lived ChaCha20-Poly1305 QR login token, checking purpose, non-empty username, and now-ms <= exp."
+          :code $ quote $ defn verify-qr-login-token (key32 token now-ms)
+            cond
+                not $ = (.len key32) 32
+                Result :err "|ChaCha20-Poly1305 QR login key must be 32 bytes"
+              (not (finite-timestamp? now-ms))
+                Result :err "|invalid QR login now-ms timestamp"
+              true $ let
+                  parts $ .split token |.
+                if
+                  not $ = (.len parts) 2
+                  Result :err "|invalid QR login token format: expected <nonce>.<ciphertext>"
+                  let
+                      nonce-b64 $ .unwrap-or (.get parts 0) |
+                      ct-b64 $ .unwrap-or (.get parts 1) |
+                    if
+                      or (.empty? nonce-b64) (.empty? ct-b64)
+                      Result :err "|invalid QR login token format: empty segment"
+                      match (base64url->buffer nonce-b64)
+                        (:err msg)
+                          Result :err $ str "|invalid QR login nonce encoding: " msg
+                        (:ok nonce12)
+                          if
+                            not $ = (.len nonce12) 12
+                            Result :err "|invalid QR login nonce length: expected 12 bytes"
+                            match (base64url->buffer ct-b64)
+                              (:err msg)
+                                Result :err $ str "|invalid QR login ciphertext encoding: " msg
+                              (:ok ciphertext)
+                                match
+                                  chacha20-poly1305-open key32 nonce12 (.to-utf8-bytes |calcit.web.qr_login) ciphertext
+                                  (:err msg)
+                                    Result :err $ str "|QR login token authentication failed: " msg
+                                  (:ok plain-buf)
+                                    match (.to-utf8 plain-buf)
+                                      (:err msg)
+                                        Result :err $ str "|invalid QR login payload UTF-8: " msg
+                                      (:ok plain-text)
+                                        match (json:parse plain-text)
+                                          (:err msg)
+                                            Result :err $ str "|invalid QR login payload JSON: " msg
+                                          (:ok doc) (decode-qr-login-payload doc now-ms)
+          :schema $ quote $ Fn Buffer String Number
+            -> $ Result String String
+          :tests $ []
+            %{} 'TestEntry (:name |qr-login-verify-validation)
+              :code $ quote $ let
+                  key32 $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  short-key $ .to-utf8-bytes |short
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token short-key |a.b 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |no-dot-token 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |a.b.c 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |.abc 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |abc. 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |+/=.abc 1000
+                assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 |AAAA.AAAA 1000
+              :tags $ #{} :pure
+            %{} 'TestEntry (:name |qr-login-verify-security)
+              :code $ quote $ let
+                  key32 $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  wrong-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                  principal $ calcit.web.auth/AuthPrincipal :subject |alice :roles ([] |user) :issued-at-ms 1000 :expires-at-ms 999999 :session-id |s1
+                match (calcit.web.auth/issue-qr-login-token key32 |alice 1000 120000)
+                  (:err e) (raise e)
+                  (:ok tok)
+                    do
+                      assert= (Result :ok |alice) (calcit.web.auth/verify-qr-login-token key32 tok 60000)
+                      assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 tok 121001
+                      assert= true $ .err? $ calcit.web.auth/verify-qr-login-token wrong-key tok 60000
+                      assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 (str tok |A) 60000
+                      assert= true $ .err? $ calcit.web.auth/open-session key32 |cw_session tok 60000
+                match (calcit.web.auth/seal-session key32 |cw_session principal)
+                  (:err e) (raise e)
+                  (:ok session-tok)
+                    assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 session-tok 60000
+                match (calcit.web.auth/seal-session key32 |calcit.web.qr_login principal)
+                  (:err e) (raise e)
+                  (:ok wrong-purpose-tok)
+                    assert= true $ .err? $ calcit.web.auth/verify-qr-login-token key32 wrong-purpose-tok 60000
+              :tags $ #{} :crypto
         'verify-shared-secret $ %{} 'CodeEntry
           :doc "|Verify a cron or internal webhook shared secret in constant time, rejecting empty expected or provided secrets."
           :code $ quote $ defn verify-shared-secret (expected-secret provided-secret)
@@ -3933,6 +4106,27 @@
                   (:err e) (raise e)
                   (:ok rnd-tok)
                     assert= (Result :ok p) (open-session aead-key |cw_sid rnd-tok 1700001000000)
+            let
+                qr-key $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                wrong-qr-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                qr-principal $ AuthPrincipal :subject |qr-user :roles ([] |user) :issued-at-ms 1700000000000 :expires-at-ms 1700003600000 :session-id |qr-sid
+              match (calcit.web.auth/issue-qr-login-token qr-key |qr-user 1700000000000 120000)
+                (:err e) (raise e)
+                (:ok qr-tok)
+                  do
+                    assert= (Result :ok |qr-user) (calcit.web.auth/verify-qr-login-token qr-key qr-tok 1700000060000)
+                    assert= (Result :ok |qr-user) (calcit.web.auth/verify-qr-login-token qr-key qr-tok 1700000120000)
+                    assert= true $ .err? $ calcit.web.auth/verify-qr-login-token qr-key qr-tok 1700000120001
+                    assert= true $ .err? $ calcit.web.auth/verify-qr-login-token wrong-qr-key qr-tok 1700000060000
+                    assert= true $ .err? $ calcit.web.auth/verify-qr-login-token qr-key (str qr-tok |A) 1700000060000
+              match (seal-session qr-key |cw_session qr-principal)
+                (:err e) (raise e)
+                (:ok sess-tok)
+                  assert= true $ .err? $ calcit.web.auth/verify-qr-login-token qr-key sess-tok 1700000060000
+              match (seal-session qr-key |calcit.web.qr_login qr-principal)
+                (:err e) (raise e)
+                (:ok wrong-purpose-tok)
+                  assert= true $ .err? $ calcit.web.auth/verify-qr-login-token qr-key wrong-purpose-tok 1700000060000
             assert= true $ verify-shared-secret |cron-key-2026 |cron-key-2026
             assert= false $ verify-shared-secret |cron-key-2026 |cron-key-2027
             assert= false $ verify-shared-secret | |
