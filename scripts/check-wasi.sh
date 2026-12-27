@@ -174,7 +174,7 @@ spin_manifest_version = 2
 
 [application]
 name = "calcit-web-demo"
-version = "0.4.0"
+version = "0.5.0"
 
 [[trigger.http]]
 route = "/..."
