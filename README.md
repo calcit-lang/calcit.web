@@ -14,7 +14,7 @@
   - `calcit.web.upstream`：围绕 `calcit:http/upstream@0.1.0` 的 7 方法闭合 REST 出站 HTTP 客户端（`UpstreamMethod` `:get` / `:post` / `:put` / `:delete` / `:patch` / `:head` / `:options`、具名白名单配置 `UpstreamConfig`、`request-upstream` / `get-upstream` / `post-upstream-json` / `put-upstream-json` / `patch-upstream-json` / `delete-upstream`、UTF-8/JSON 响应解码与 `UpstreamErr -> ApiError` 网关错误映射）。
   - `calcit.web.auth`：基于 `calcit.std` `0.8.0` 预构建零导入密码学组件（`calcit:std-crypto/ops@0.1.0`）的名义 `AuthPrincipal`、Argon2id 密码哈希与校验、HS256 / EdDSA（Ed25519）JWT 签发与常量时间验签、绑定 Cookie 名称为 AAD 的 ChaCha20-Poly1305 会话令牌密封与解密、无状态短生命周期 AEAD 二维码登录令牌（`issue-qr-login-token` / `verify-qr-login-token`，绑定独立 AAD 与 `qr_login` 用途声明），以及 Cron / 内部 Webhook 常量时间共享密钥校验。
   - `calcit.web.auth-routes`：基于 `calcit.web.auth`、`calcit.web.http` 与 `calcit.web.router` 的可复用完整认证与扫码登录路由构造器（名义 `AuthUserRecord`、`AuthRoutesConfig`、`default-auth-routes-config`、`auth-user->public-json`、`normalize-username`、`validate-password`、`make-auth-routes`），一次性装配 `POST /api/auth/register`（常量时间邀请码门控、用户名/密码校验、Argon2id 哈希）、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`、`POST /api/auth/qr-token` 与 `POST /api/auth/qr-exchange`。
-  - `calcit.web.router`：名义 `WebContext`、支持精确分段/`:param`/尾部 `*wildcard` 及自动 `405 Allow` / `404` 的 `Route` 路由器、`result-handler` 与 `authed-handler` `Result<HttpResponse, ApiError>` 处理器适配器（配合 `let?` 扁平化错误返回并自动附加 `request-id`）、可组合中间件管线（CORS、安全响应头、Bearer JWT、加密 Cookie 会话、双模认证、角色守卫、Cron 密钥守卫）与顶层 `serve-http` WASI HTTP 适配器（`X-Request-Id` 传播与安全生成、`monotonic-time-ms` 耗时统计、结构化 JSON 访问日志）。
+  - `calcit.web.router`：名义 `WebContext`、支持精确分段/`:param`/尾部 `*wildcard` 及自动 `405 Allow` / `404` 的 `Route` 路由器、`result-handler` 与 `authed-handler` `Result<HttpResponse, ApiError>` 处理器适配器（配合 `let?` 扁平化错误返回并自动附加 `request-id`）、内置前端错误上报路由 `client-error-route`（`POST /api/client-error`，限制 4 KiB 并以 `app=<host>-web`、`layer=frontend`、`msg=client_error` 落盘）、可组合中间件管线（CORS、安全响应头、Bearer JWT、加密 Cookie 会话、双模认证、角色守卫、Cron 密钥守卫）与顶层 `serve-http` WASI HTTP 适配器（`X-Request-Id` 传播与安全生成、`monotonic-time-ms` 耗时统计、带 `app` / `host` / `layer=backend` 与按状态码分级的结构化 JSON 访问日志）。
 - **非职责**：
   - 不捆绑特定 SQL / KV 数据库 schema 或业务 ORM（数据库导入由宿主应用按 `calcit:db/sql@0.1.0`、`calcit:db/kv@0.1.0` 或 Spin SDK WIT 接口显式声明）。
   - 不包含前端视图模板引擎或浏览器 DOM/JS FFI（前端投影继续由 Respo / Calcium Workflow 承担）。
@@ -234,6 +234,26 @@ let
 ```bash
 calcit calcit.cirru wasi --entry http-demo --world http -o app.wasm
 spin up --from app.wasm --listen 127.0.0.1:3000
+```
+
+### 7. 可复用认证路由套件与前端错误上报（`calcit.web.auth-routes` + `client-error-route`）
+
+使用 `make-auth-routes` 可一次性接入注册（支持邀请码门控）、登录、登出、`/api/auth/me` 与 AEAD 二维码扫码登录（`/api/auth/qr-token`、`/api/auth/qr-exchange`），配合 `client-error-route` 实现自建前后端分层日志：
+
+```cirru.no-check
+ns app.routes-demo $ :require
+  calcit.web.auth-routes :refer $ AuthUserRecord default-auth-routes-config make-auth-routes
+  calcit.web.router :refer $ Route client-error-route
+
+let
+    auth-cfg $ default-auth-routes-config jwt-secret session-key |app_session true invite-code
+    auth-routes $ make-auth-routes auth-cfg find-user-by-username create-user
+    routes $ .concat
+      []
+        Route :method (HttpMethod :get) :pattern |/health :handler health-handler
+        client-error-route
+      , auth-routes
+  routes
 ```
 
 ## 验证与门禁
