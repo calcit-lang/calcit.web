@@ -6,13 +6,14 @@
 
 ## 模块状态与契约边界
 
-- **状态**：`production`（`0.5.0`，100% `full` 静态类型覆盖，零 `Dynamic`、零 `@calcit/procs`、零本地 Rust/C 编译步骤）。
+- **状态**：`production`（`0.6.0`，100% `full` 静态类型覆盖，零 `Dynamic`、零 `@calcit/procs`、零本地 Rust/C 编译步骤）。
 - **职责**：
   - `calcit.web.http`：闭合名义 HTTP 请求/响应头工具、UTF-8 `%XX` 查询参数与分页解析、RFC 6265 Cookie 解析与 `Set-Cookie` 构造、标准 `ApiError` JSON 错误信封（含 `429` `too-many-requests`）、`mime-type-for-path` 确定性 Web 资源 MIME 映射、`respond-with-etag` ETag 条件响应（自动处理 `200` 与 `304 Not Modified`）、纯函数固定窗口限流器（`RateLimitWindow` / `RateLimitDecision` / `check-rate-limit-window` / `rate-limit-headers`）、有界 JSON / `application/x-www-form-urlencoded` 表单请求体读取（`415` / `413` / `400`），以及面向 `let?` 扁平管线的强类型 JSON 字段提取器（`require-json-object`、`json-req-str`/`json-opt-str`、`json-req-int`/`json-opt-int`、`json-req-bool`/`json-opt-bool`、`json-req-array`/`json-opt-array`）与错误映射辅助（`map-err->api-error`、`option-or-err`、`or-bad-request`、`or-internal-error`、`or-not-found`）。
   - `calcit.web.multipart`：遵循 RFC 7578 与 RFC 2046 的二进制安全 `multipart/form-data` 解析器（名义 `MultipartPart`、`extract-multipart-boundary`、`parse-multipart-bytes`、`read-multipart-body`、`part-text`、`find-part`、`find-parts`），直接基于 `Buffer` 字节切片保留任意非 UTF-8 原始二进制字节（如 `0x00`、`0xFF`、PNG 头部），支持无引号与引号 `boundary`、多文件同名字段、`415` / `413` / `400` 状态映射及 `max-parts` 上限保护。
   - `calcit.web.sse`：遵循 WHATWG Server-Sent Events 规范的名义 `SseEvent`、CR/LF 头注入拒绝与多行 `data:` 帧编码（`format-sse-frame` / `format-sse-comment`）、兼容 WASI HTTP 0.2（不含受禁 hop-by-hop `Connection` 头）的 `sse-headers`，以及基于 `HttpStreamWriter` 的增量流式写出器（`sse-stream-response!` / `sse-write-event!` / `sse-write-comment!`，在 WASI `--world http` 实时分块刷写并在 Native `:tests` 原生累积验证）。
   - `calcit.web.upstream`：围绕 `calcit:http/upstream@0.1.0` 的 7 方法闭合 REST 出站 HTTP 客户端（`UpstreamMethod` `:get` / `:post` / `:put` / `:delete` / `:patch` / `:head` / `:options`、具名白名单配置 `UpstreamConfig`、`request-upstream` / `get-upstream` / `post-upstream-json` / `put-upstream-json` / `patch-upstream-json` / `delete-upstream`、UTF-8/JSON 响应解码与 `UpstreamErr -> ApiError` 网关错误映射）。
   - `calcit.web.auth`：基于 `calcit.std` `0.8.0` 预构建零导入密码学组件（`calcit:std-crypto/ops@0.1.0`）的名义 `AuthPrincipal`、Argon2id 密码哈希与校验、HS256 / EdDSA（Ed25519）JWT 签发与常量时间验签、绑定 Cookie 名称为 AAD 的 ChaCha20-Poly1305 会话令牌密封与解密、无状态短生命周期 AEAD 二维码登录令牌（`issue-qr-login-token` / `verify-qr-login-token`，绑定独立 AAD 与 `qr_login` 用途声明），以及 Cron / 内部 Webhook 常量时间共享密钥校验。
+  - `calcit.web.auth-routes`：基于 `calcit.web.auth`、`calcit.web.http` 与 `calcit.web.router` 的可复用完整认证与扫码登录路由构造器（名义 `AuthUserRecord`、`AuthRoutesConfig`、`default-auth-routes-config`、`auth-user->public-json`、`normalize-username`、`validate-password`、`make-auth-routes`），一次性装配 `POST /api/auth/register`（常量时间邀请码门控、用户名/密码校验、Argon2id 哈希）、`POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`、`POST /api/auth/qr-token` 与 `POST /api/auth/qr-exchange`。
   - `calcit.web.router`：名义 `WebContext`、支持精确分段/`:param`/尾部 `*wildcard` 及自动 `405 Allow` / `404` 的 `Route` 路由器、`result-handler` 与 `authed-handler` `Result<HttpResponse, ApiError>` 处理器适配器（配合 `let?` 扁平化错误返回并自动附加 `request-id`）、可组合中间件管线（CORS、安全响应头、Bearer JWT、加密 Cookie 会话、双模认证、角色守卫、Cron 密钥守卫）与顶层 `serve-http` WASI HTTP 适配器（`X-Request-Id` 传播与安全生成、`monotonic-time-ms` 耗时统计、结构化 JSON 访问日志）。
 - **非职责**：
   - 不捆绑特定 SQL / KV 数据库 schema 或业务 ORM（数据库导入由宿主应用按 `calcit:db/sql@0.1.0`、`calcit:db/kv@0.1.0` 或 Spin SDK WIT 接口显式声明）。
@@ -39,7 +40,7 @@
   :version |0.1.0
   :dependencies $ {}
     |calcit-lang/calcit.std |0.8.0
-    |calcit-lang/calcit.web |0.5.0
+    |calcit-lang/calcit.web |0.6.0
 ```
 
 ## 核心用法示例

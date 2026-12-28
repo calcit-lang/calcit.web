@@ -643,6 +643,481 @@
         quote $ ns calcit.web.auth $ :require
           calcit.std.crypto.wit :refer $ argon2id-hash argon2id-verify hmac-sha256 hmac-sha256-verify constant-time-eq-text ed25519-public-key ed25519-sign ed25519-verify chacha20-poly1305-seal chacha20-poly1305-open
           calcit.std.encoding :refer $ base64url-encode base64url-decode base64url-encode-bytes base64url-decode-bytes hex-encode-bytes hex-decode-bytes
+    'calcit.web.auth-routes $ %{} 'FileEntry
+      :defs $ {}
+        'AuthRoutesConfig $ %{} 'CodeEntry
+          :doc "|Configuration for reusable authentication and QR login routes."
+          :code $ quote $ defstruct AuthRoutesConfig (:jwt-secret Buffer) (:session-key Buffer) (:cookie-name String) (:cookie-secure? Bool) (:session-ttl-sec Number)
+            :invite-code $ Option String
+            :qr-ttl-sec Number
+          :schema $ quote StructDef
+        'AuthUserRecord $ %{} 'CodeEntry
+          :doc "|Persisted user record required by reusable auth route handlers."
+          :code $ quote $ defstruct AuthUserRecord (:id Number) (:username String) (:nickname String) (:password-hash String) (:created-at-ms Number)
+          :schema $ quote StructDef
+        'auth-user->public-json $ %{} 'CodeEntry
+          :doc "|Project an AuthUserRecord into its public JSON object without password hash."
+          :code $ quote $ defn auth-user->public-json (user)
+            JsonValue :object $ {}
+              |id $ JsonValue :number $ :id user
+              |username $ JsonValue :string $ :username user
+              |nickname $ JsonValue :string $ :nickname user
+          :schema $ quote $ Fn AuthUserRecord (-> JsonValue)
+        'default-auth-routes-config $ %{} 'CodeEntry
+          :doc "|Construct an AuthRoutesConfig with standard 30-day session TTL and 120-second QR token TTL."
+          :code $ quote $ defn default-auth-routes-config (jwt-secret session-key cookie-name cookie-secure? invite-code)
+            AuthRoutesConfig :jwt-secret jwt-secret :session-key session-key :cookie-name cookie-name :cookie-secure? cookie-secure? :session-ttl-sec 2592000 :invite-code invite-code :qr-ttl-sec 120
+          :schema $ quote $ Fn Buffer Buffer String Bool (Option String) (-> AuthRoutesConfig)
+        'effective-qr-ttl-sec $ %{} 'CodeEntry
+          :doc "|Return positive QR login token TTL in seconds, defaulting to 120."
+          :code $ quote $ defn effective-qr-ttl-sec (cfg)
+            if
+              > (:qr-ttl-sec cfg) 0
+              :qr-ttl-sec cfg
+              , 120
+          :schema $ quote $ Fn AuthRoutesConfig (-> Number)
+          :tags $ #{} :internal
+        'has-whitespace-loop $ %{} 'CodeEntry
+          :doc "|Check whether a string contains ASCII whitespace."
+          :code $ quote $ defn has-whitespace-loop (s i n)
+            if (>= i n) false $ match (.get s i)
+              (:none) false
+              (:some ch)
+                if
+                  or (= ch "| ")
+                    or (= ch "|\t")
+                      or (= ch "|\n") (= ch "|")
+                  , true $ recur s (+ i 1) n
+          :schema $ quote $ Fn String Number Number (-> Bool)
+          :tags $ #{} :internal
+        'issue-auth-response $ %{} 'CodeEntry
+          :doc "|Issue HS256 JWT, encrypted session Set-Cookie header, and public user JSON response."
+          :code $ quote $ defn issue-auth-response (cfg ctx status user)
+            let
+                now-ms $ unix-time-ms
+                ttl-ms $ * (:session-ttl-sec cfg) 1000
+                principal $ AuthPrincipal :subject (:username user) :roles ([] |user) :issued-at-ms now-ms :expires-at-ms (+ now-ms ttl-ms) :session-id $ :request-id ctx
+              let?
+                  jwt $ map-err->api-error
+                    sign-jwt-hs256 (:jwt-secret cfg) principal
+                    fn (msg)
+                      fn-type $ Fn String $ -> ApiError
+                      internal-error $ str "|JWT signing error: " msg
+                  sealed-sid $ map-err->api-error
+                    seal-session (:session-key cfg) (:cookie-name cfg) principal
+                    fn (msg)
+                      fn-type $ Fn String $ -> ApiError
+                      internal-error $ str "|session seal error: " msg
+                let
+                    cookie-hdr $ set-cookie-header (:cookie-name cfg) sealed-sid $ session-cookie-spec cfg
+                    payload $ JsonValue :object $ {}
+                      |ok $ JsonValue :bool true
+                      |token $ JsonValue :string jwt
+                      |user $ auth-user->public-json user
+                  Result :ok $ with-header (json-response status payload) (:name cookie-hdr) (:value cookie-hdr)
+          :schema $ quote $ Fn AuthRoutesConfig WebContext UInt16 AuthUserRecord
+            -> $ Result HttpResponse ApiError
+            :features :io
+          :tags $ #{} :internal
+        'make-auth-routes $ %{} 'CodeEntry
+          :doc "|Build reusable authentication and QR login routes: POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout, GET /api/auth/me, POST /api/auth/qr-token, and POST /api/auth/qr-exchange."
+          :code $ quote $ defn make-auth-routes (cfg find-by-username create-user)
+            let
+                auth-mw $ bearer-or-cookie-auth-middleware (:jwt-secret cfg) (:session-key cfg) (:cookie-name cfg)
+                public-routes $ []
+                  Route :method (HttpMethod :post) :pattern |/api/auth/register :handler $ make-register-handler cfg create-user
+                  Route :method (HttpMethod :post) :pattern |/api/auth/login :handler $ make-login-handler cfg find-by-username
+                  Route :method (HttpMethod :post) :pattern |/api/auth/logout :handler $ make-logout-handler cfg
+                  Route :method (HttpMethod :post) :pattern |/api/auth/qr-exchange :handler $ make-qr-exchange-handler cfg find-by-username
+                authed-routes $ wrap-routes ([] auth-mw)
+                  []
+                    Route :method (HttpMethod :get) :pattern |/api/auth/me :handler $ make-me-handler find-by-username
+                    Route :method (HttpMethod :post) :pattern |/api/auth/qr-token :handler $ make-qr-token-handler cfg
+              .concat public-routes authed-routes
+          :schema $ quote $ Fn AuthRoutesConfig
+            Fn String String
+              -> $ Result (Option AuthUserRecord) ApiError
+              :features :io
+            Fn String String String String Number
+              -> $ Result AuthUserRecord ApiError
+              :features :io
+            -> $ List Route
+          :tests $ []
+            %{} 'TestEntry (:name |register-invite-gate-and-success)
+              :code $ quote $ let
+                  jwt-secret $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  sess-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                  find-none $ fn (_req-id _username)
+                    fn-type $ Fn String String
+                      -> $ Result (Option AuthUserRecord) ApiError
+                      :features :io
+                    Result :ok None
+                  create-ok $ fn (_req-id username nickname phc now-ms)
+                    fn-type $ Fn String String String String Number
+                      -> $ Result AuthUserRecord ApiError
+                      :features :io
+                    Result :ok $ calcit.web.auth-routes/AuthUserRecord :id 1 :username username :nickname nickname :password-hash phc :created-at-ms now-ms
+                  closed-cfg $ calcit.web.auth-routes/default-auth-routes-config jwt-secret sess-key |test_sid true None
+                  open-cfg $ calcit.web.auth-routes/default-auth-routes-config jwt-secret sess-key |test_sid true $ Some |invite-42
+                  closed-routes $ calcit.web.auth-routes/make-auth-routes closed-cfg find-none create-ok
+                  open-routes $ calcit.web.auth-routes/make-auth-routes open-cfg find-none create-ok
+                  mk-reg-req $ fn (invite)
+                    fn-type $ Fn String $ -> HttpRequest
+                    HttpRequest :method (HttpMethod :post) :path |/api/auth/register :headers
+                      [] $ calcit.web.http/make-header |content-type |application/json
+                      , :body $ HttpBody :text $ .to-json
+                        JsonValue :object $ {}
+                          |invite_code $ JsonValue :string invite
+                          |username $ JsonValue :string "| alice "
+                          |password $ JsonValue :string |password123
+                          |nickname $ JsonValue :string |Alice
+                  closed-resp $ .unwrap $ calcit.web.router/serve-http ([]) closed-routes (mk-reg-req |invite-42)
+                  wrong-resp $ .unwrap $ calcit.web.router/serve-http ([]) open-routes (mk-reg-req |wrong-code)
+                  ok-resp $ .unwrap $ calcit.web.router/serve-http ([]) open-routes (mk-reg-req |invite-42)
+                  cookie-opt $ .foldl (:headers ok-resp) None $ fn (acc h)
+                    if
+                      = (:name h) |Set-Cookie
+                      Some $ :value h
+                      , acc
+                  body-text $ match (:body ok-resp)
+                    (:text t) t
+                    (:bytes _b) |
+                    (:empty) |
+                  doc $ .unwrap $ json:parse body-text
+                  obj $ .unwrap $ calcit.web.http/require-json-object doc
+                  tok $ .unwrap $ calcit.web.http/json-req-str obj |token
+                assert= (assert-type 403 UInt16) (:status closed-resp)
+                assert= (assert-type 403 UInt16) (:status wrong-resp)
+                assert= (assert-type 201 UInt16) (:status ok-resp)
+                assert= true $ .some? cookie-opt
+                assert= true $ .includes? (.unwrap cookie-opt) |test_sid=
+                assert= true $ .includes? (.unwrap cookie-opt) |HttpOnly
+                assert= true $ .ok? $ calcit.web.auth/verify-jwt-hs256 jwt-secret tok (unix-time-ms)
+              :tags $ #{} :crypto :io
+            %{} 'TestEntry (:name |login-me-and-logout)
+              :code $ quote $ let
+                  jwt-secret $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  sess-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                  phc $ .unwrap $ calcit.web.auth/hash-password |password123
+                  alice $ calcit.web.auth-routes/AuthUserRecord :id 7 :username |alice :nickname |Alice :password-hash phc :created-at-ms 1700000000000
+                  find-user $ fn (_req-id username)
+                    fn-type $ Fn String String
+                      -> $ Result (Option AuthUserRecord) ApiError
+                      :features :io
+                    if (= username |alice)
+                      Result :ok $ Some alice
+                      Result :ok None
+                  create-unused $ fn (_req-id username nickname pw-phc now-ms)
+                    fn-type $ Fn String String String String Number
+                      -> $ Result AuthUserRecord ApiError
+                      :features :io
+                    Result :ok $ calcit.web.auth-routes/AuthUserRecord :id 8 :username username :nickname nickname :password-hash pw-phc :created-at-ms now-ms
+                  cfg $ calcit.web.auth-routes/default-auth-routes-config jwt-secret sess-key |test_sid false None
+                  routes $ calcit.web.auth-routes/make-auth-routes cfg find-user create-unused
+                  bad-login-req $ HttpRequest :method (HttpMethod :post) :path |/api/auth/login :headers
+                    [] $ calcit.web.http/make-header |content-type |application/json
+                    , :body $ HttpBody :text
+                      .to-json $ JsonValue :object $ {}
+                        |username $ JsonValue :string |alice
+                        |password $ JsonValue :string |wrongpass99
+                  ok-login-req $ HttpRequest :method (HttpMethod :post) :path |/api/auth/login :headers
+                    [] $ calcit.web.http/make-header |content-type |application/json
+                    , :body $ HttpBody :text
+                      .to-json $ JsonValue :object $ {}
+                        |username $ JsonValue :string |alice
+                        |password $ JsonValue :string |password123
+                  bad-login-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes bad-login-req
+                  ok-login-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes ok-login-req
+                  login-text $ match (:body ok-login-resp)
+                    (:text t) t
+                    (:bytes _b) |
+                    (:empty) |
+                  login-obj $ .unwrap $ calcit.web.http/require-json-object
+                    .unwrap $ json:parse login-text
+                  jwt $ .unwrap $ calcit.web.http/json-req-str login-obj |token
+                  unauth-me-req $ HttpRequest :method (HttpMethod :get) :path |/api/auth/me :headers ([]) :body $ HttpBody :empty
+                  auth-me-req $ HttpRequest :method (HttpMethod :get) :path |/api/auth/me :headers
+                    [] $ calcit.web.http/make-header |Authorization $ str "|Bearer " jwt
+                    , :body $ HttpBody :empty
+                  unauth-me-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes unauth-me-req
+                  auth-me-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes auth-me-req
+                  logout-req $ HttpRequest :method (HttpMethod :post) :path |/api/auth/logout :headers ([]) :body $ HttpBody :empty
+                  logout-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes logout-req
+                  logout-cookie $ .foldl (:headers logout-resp) None $ fn (acc h)
+                    if
+                      = (:name h) |Set-Cookie
+                      Some $ :value h
+                      , acc
+                assert= (assert-type 401 UInt16) (:status bad-login-resp)
+                assert= (assert-type 200 UInt16) (:status ok-login-resp)
+                assert= (assert-type 401 UInt16) (:status unauth-me-resp)
+                assert= (assert-type 200 UInt16) (:status auth-me-resp)
+                assert= (assert-type 200 UInt16) (:status logout-resp)
+                assert= true $ .some? logout-cookie
+                assert= true $ .includes? (.unwrap logout-cookie) |Max-Age=0
+              :tags $ #{} :crypto :io
+            %{} 'TestEntry (:name |qr-token-and-exchange)
+              :code $ quote $ let
+                  jwt-secret $ .to-utf8-bytes |0123456789abcdef0123456789abcdef
+                  sess-key $ .to-utf8-bytes |fedcba9876543210fedcba9876543210
+                  alice $ calcit.web.auth-routes/AuthUserRecord :id 9 :username |alice :nickname |Alice :password-hash |unused :created-at-ms 1700000000000
+                  find-alice $ fn (_req-id username)
+                    fn-type $ Fn String String
+                      -> $ Result (Option AuthUserRecord) ApiError
+                      :features :io
+                    if (= username |alice)
+                      Result :ok $ Some alice
+                      Result :ok None
+                  find-none $ fn (_req-id _username)
+                    fn-type $ Fn String String
+                      -> $ Result (Option AuthUserRecord) ApiError
+                      :features :io
+                    Result :ok None
+                  create-unused $ fn (_req-id username nickname pw-phc now-ms)
+                    fn-type $ Fn String String String String Number
+                      -> $ Result AuthUserRecord ApiError
+                      :features :io
+                    Result :ok $ calcit.web.auth-routes/AuthUserRecord :id 10 :username username :nickname nickname :password-hash pw-phc :created-at-ms now-ms
+                  cfg $ calcit.web.auth-routes/default-auth-routes-config jwt-secret sess-key |test_sid true None
+                  routes $ calcit.web.auth-routes/make-auth-routes cfg find-alice create-unused
+                  missing-user-routes $ calcit.web.auth-routes/make-auth-routes cfg find-none create-unused
+                  now-ms $ unix-time-ms
+                  jwt $ .unwrap $ calcit.web.auth/sign-jwt-hs256 jwt-secret
+                    calcit.web.auth/AuthPrincipal :subject |alice :roles ([] |user) :issued-at-ms now-ms :expires-at-ms (+ now-ms 60000) :session-id |req-qr
+                  qr-req $ HttpRequest :method (HttpMethod :post) :path |/api/auth/qr-token :headers
+                    [] $ calcit.web.http/make-header |Authorization $ str "|Bearer " jwt
+                    , :body $ HttpBody :empty
+                  qr-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes qr-req
+                  qr-text $ match (:body qr-resp)
+                    (:text t) t
+                    (:bytes _b) |
+                    (:empty) |
+                  qr-obj $ .unwrap $ calcit.web.http/require-json-object
+                    .unwrap $ json:parse qr-text
+                  qr-tok $ .unwrap $ calcit.web.http/json-req-str qr-obj |token
+                  ttl-sec $ .unwrap $ calcit.web.http/json-req-int qr-obj |expires_in_sec
+                  mk-exch-req $ fn (tok)
+                    fn-type $ Fn String $ -> HttpRequest
+                    HttpRequest :method (HttpMethod :post) :path |/api/auth/qr-exchange :headers
+                      [] $ calcit.web.http/make-header |content-type |application/json
+                      , :body $ HttpBody :text $ .to-json
+                        JsonValue :object $ {} $ |token (JsonValue :string tok)
+                  exch-ok $ .unwrap $ calcit.web.router/serve-http ([]) routes (mk-exch-req qr-tok)
+                  exch-tampered $ .unwrap $ calcit.web.router/serve-http ([]) routes
+                    mk-exch-req $ str qr-tok |x
+                  exch-missing $ .unwrap $ calcit.web.router/serve-http ([]) missing-user-routes (mk-exch-req qr-tok)
+                  exch-cookie $ .foldl (:headers exch-ok) None $ fn (acc h)
+                    if
+                      = (:name h) |Set-Cookie
+                      Some $ :value h
+                      , acc
+                assert= (assert-type 200 UInt16) (:status qr-resp)
+                assert= 120 ttl-sec
+                assert= (assert-type 200 UInt16) (:status exch-ok)
+                assert= true $ .some? exch-cookie
+                assert= (assert-type 401 UInt16) (:status exch-tampered)
+                assert= (assert-type 401 UInt16) (:status exch-missing)
+              :tags $ #{} :crypto :io
+        'make-login-handler $ %{} 'CodeEntry (:doc "|Build POST /api/auth/login handler.")
+          :code $ quote $ defn make-login-handler (cfg find-by-username)
+            result-handler $ fn (ctx)
+              fn-type $ Fn WebContext
+                -> $ Result HttpResponse ApiError
+                :features :io
+              let?
+                  doc $ read-json-body (:request ctx) 16384
+                  obj $ require-json-object doc
+                  raw-username $ json-req-str obj |username
+                  username $ or-bad-request $ normalize-username raw-username
+                  password $ json-req-str obj |password
+                  user-opt $ find-by-username (:request-id ctx) username
+                  user $ option-or-err user-opt $ unauthorized "|invalid username or password"
+                  valid? $ map-err->api-error
+                    verify-password password $ :password-hash user
+                    fn (msg)
+                      fn-type $ Fn String $ -> ApiError
+                      internal-error $ str "|password verification error: " msg
+                  _ $ if valid? (Result :ok &unit)
+                    Result :err $ unauthorized "|invalid username or password"
+                issue-auth-response cfg ctx (assert-type 200 UInt16) user
+          :schema $ quote $ Fn AuthRoutesConfig
+            Fn String String
+              -> $ Result (Option AuthUserRecord) ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'make-logout-handler $ %{} 'CodeEntry (:doc "|Build POST /api/auth/logout handler.")
+          :code $ quote $ defn make-logout-handler (cfg)
+            fn (ctx)
+              fn-type $ Fn WebContext (-> HttpResponse) (:features :io)
+              let
+                  clr-hdr $ clear-cookie-header (:cookie-name cfg) (session-cookie-spec cfg)
+                  body $ JsonValue :object $ {}
+                    |ok $ JsonValue :bool true
+                    |request_id $ JsonValue :string $ :request-id ctx
+                with-header (ok-json body) (:name clr-hdr) (:value clr-hdr)
+          :schema $ quote $ Fn AuthRoutesConfig
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'make-me-handler $ %{} 'CodeEntry (:doc "|Build GET /api/auth/me handler.")
+          :code $ quote $ defn make-me-handler (find-by-username)
+            authed-handler $ fn (ctx principal)
+              fn-type $ Fn WebContext AuthPrincipal
+                -> $ Result HttpResponse ApiError
+                :features :io
+              let?
+                  user-opt $ find-by-username (:request-id ctx) (:subject principal)
+                  user $ option-or-err user-opt $ unauthorized "|user not found"
+                Result :ok $ ok-json $ JsonValue :object
+                  {}
+                    |ok $ JsonValue :bool true
+                    |user $ auth-user->public-json user
+          :schema $ quote $ Fn
+            Fn String String
+              -> $ Result (Option AuthUserRecord) ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'make-qr-exchange-handler $ %{} 'CodeEntry (:doc "|Build POST /api/auth/qr-exchange handler.")
+          :code $ quote $ defn make-qr-exchange-handler (cfg find-by-username)
+            result-handler $ fn (ctx)
+              fn-type $ Fn WebContext
+                -> $ Result HttpResponse ApiError
+                :features :io
+              let
+                  now-ms $ unix-time-ms
+                let?
+                    doc $ read-json-body (:request ctx) 16384
+                    obj $ require-json-object doc
+                    token $ json-req-str obj |token
+                    username $ map-err->api-error
+                      verify-qr-login-token (:session-key cfg) token now-ms
+                      fn (_msg)
+                        fn-type $ Fn String $ -> ApiError
+                        unauthorized "|invalid or expired QR login token"
+                    user-opt $ find-by-username (:request-id ctx) username
+                    user $ option-or-err user-opt $ unauthorized "|user not found"
+                  issue-auth-response cfg ctx (assert-type 200 UInt16) user
+          :schema $ quote $ Fn AuthRoutesConfig
+            Fn String String
+              -> $ Result (Option AuthUserRecord) ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'make-qr-token-handler $ %{} 'CodeEntry (:doc "|Build POST /api/auth/qr-token handler.")
+          :code $ quote $ defn make-qr-token-handler (cfg)
+            authed-handler $ fn (ctx principal)
+              fn-type $ Fn WebContext AuthPrincipal
+                -> $ Result HttpResponse ApiError
+                :features :io
+              let
+                  now-ms $ unix-time-ms
+                  ttl-sec $ effective-qr-ttl-sec cfg
+                  ttl-ms $ * ttl-sec 1000
+                let?
+                    tok $ map-err->api-error
+                      issue-qr-login-token (:session-key cfg) (:subject principal) now-ms ttl-ms
+                      fn (msg)
+                        fn-type $ Fn String $ -> ApiError
+                        internal-error $ str "|QR login token error: " msg
+                  Result :ok $ ok-json $ JsonValue :object
+                    {}
+                      |ok $ JsonValue :bool true
+                      |token $ JsonValue :string tok
+                      |expires_in_sec $ JsonValue :number ttl-sec
+                      |expires_in $ JsonValue :number ttl-sec
+                      |expires_at_ms $ JsonValue :number $ + now-ms ttl-ms
+          :schema $ quote $ Fn AuthRoutesConfig
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'make-register-handler $ %{} 'CodeEntry (:doc "|Build POST /api/auth/register handler.")
+          :code $ quote $ defn make-register-handler (cfg create-user)
+            result-handler $ fn (ctx)
+              fn-type $ Fn WebContext
+                -> $ Result HttpResponse ApiError
+                :features :io
+              let?
+                  expected-invite $ option-or-err (:invite-code cfg)
+                    forbidden "|registration is closed: invite code is not configured"
+                  doc $ read-json-body (:request ctx) 16384
+                  obj $ require-json-object doc
+                  provided-invite $ map-err->api-error (json-req-str obj |invite_code)
+                    fn (_)
+                      fn-type $ Fn ApiError $ -> ApiError
+                      forbidden "|invite_code is required"
+                  _ $ if (verify-shared-secret expected-invite provided-invite) (Result :ok &unit)
+                    Result :err $ forbidden "|invalid invite_code"
+                  raw-username $ json-req-str obj |username
+                  username $ or-bad-request $ normalize-username raw-username
+                  raw-password $ json-req-str obj |password
+                  password $ or-bad-request $ validate-password raw-password
+                  raw-nick-str $ json-opt-str obj |nickname |
+                let
+                    raw-nick $ .trim raw-nick-str "| "
+                    nickname $ if (.empty? raw-nick) username raw-nick
+                  let?
+                      phc $ map-err->api-error (hash-password password)
+                        fn (msg)
+                          fn-type $ Fn String $ -> ApiError
+                          internal-error $ str "|Argon2id error: " msg
+                      saved-user $ create-user (:request-id ctx) username nickname phc $ unix-time-ms
+                    issue-auth-response cfg ctx (assert-type 201 UInt16) saved-user
+          :schema $ quote $ Fn AuthRoutesConfig
+            Fn String String String String Number
+              -> $ Result AuthUserRecord ApiError
+              :features :io
+            -> $ Fn WebContext (-> HttpResponse) (:features :io)
+          :tags $ #{} :internal
+        'normalize-username $ %{} 'CodeEntry
+          :doc "|Trim and validate a username (2..=32 chars, no ASCII whitespace)."
+          :code $ quote $ defn normalize-username (raw)
+            let
+                trimmed $ .trim raw "| "
+                n $ .len trimmed
+              cond
+                  < n 2
+                  Result :err "|username must be at least 2 characters"
+                (> n 32) (Result :err "|username must be at most 32 characters")
+                (has-whitespace-loop trimmed 0 n) (Result :err "|username cannot contain whitespace")
+                true $ Result :ok trimmed
+          :schema $ quote $ Fn String
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |validation)
+            :code $ quote $ do
+              assert= (Result :ok |alice) (calcit.web.auth-routes/normalize-username "| alice ")
+              assert= true $ .err? $ calcit.web.auth-routes/normalize-username |a
+              assert= true $ .err? $ calcit.web.auth-routes/normalize-username "|bad user"
+              assert= true $ .err? $ calcit.web.auth-routes/normalize-username |abcdefghijklmnopqrstuvwxyz1234567
+            :tags $ #{} :pure
+        'session-cookie-spec $ %{} 'CodeEntry
+          :doc "|Build the HttpOnly SameSite=Lax session CookieSpec from AuthRoutesConfig."
+          :code $ quote $ defn session-cookie-spec (cfg)
+            CookieSpec :path |/ :max-age
+              Some $ :session-ttl-sec cfg
+              , :http-only true :secure (:cookie-secure? cfg) :same-site $ SameSite :lax
+          :schema $ quote $ Fn AuthRoutesConfig (-> CookieSpec)
+          :tags $ #{} :internal
+        'validate-password $ %{} 'CodeEntry (:doc "|Validate a raw password length (8..=128 chars).")
+          :code $ quote $ defn validate-password (raw)
+            let
+                n $ .len raw
+              cond
+                  < n 8
+                  Result :err "|password must be at least 8 characters"
+                (> n 128) (Result :err "|password must be at most 128 characters")
+                true $ Result :ok raw
+          :schema $ quote $ Fn String
+            -> $ Result String String
+          :tests $ [] $ %{} 'TestEntry (:name |length-bounds)
+            :code $ quote $ do
+              assert= (Result :ok |secret12) (calcit.web.auth-routes/validate-password |secret12)
+              assert= true $ .err? $ calcit.web.auth-routes/validate-password |short7
+            :tags $ #{} :pure
+      :ns $ %{} 'NsEntry $ :code
+        quote $ ns calcit.web.auth-routes $ :require
+          calcit.web.http :refer $ ApiError CookieSpec SameSite clear-cookie-header forbidden internal-error json-opt-str json-req-str json-response map-err->api-error ok-json option-or-err or-bad-request read-json-body require-json-object set-cookie-header unauthorized with-header
+          calcit.web.auth :refer $ AuthPrincipal hash-password issue-qr-login-token seal-session sign-jwt-hs256 verify-password verify-qr-login-token verify-shared-secret
+          calcit.web.router :refer $ Route WebContext authed-handler bearer-or-cookie-auth-middleware result-handler wrap-routes
     'calcit.web.demo $ %{} 'FileEntry
       :defs $ {}
         'demo-cookie-key $ %{} 'CodeEntry
@@ -4760,6 +5235,7 @@
           calcit.web.sse :refer $ SseEvent format-sse-comment format-sse-frame sse-data sse-event sse-headers sse-named
           calcit.web.upstream :refer $ UpstreamConfig UpstreamErr UpstreamHeader UpstreamMethod UpstreamResp default-upstream-config format-upstream-error make-upstream-header upstream-err->api-error upstream-resp-header upstream-resp-json upstream-resp-ok? upstream-resp-text with-upstream-bearer with-upstream-limits
           calcit.web.demo :refer $ demo-cookie-key demo-cookie-name demo-core-routes demo-cron-secret demo-jwt-secret demo-middlewares
+          calcit.web.auth-routes :refer $ AuthRoutesConfig AuthUserRecord auth-user->public-json default-auth-routes-config make-auth-routes normalize-username validate-password
     'calcit.web.upstream $ %{} 'FileEntry
       :defs $ {}
         'UpstreamConfig $ %{} 'CodeEntry
