@@ -3288,6 +3288,82 @@
               Fn WebContext (-> HttpResponse) (:features :io)
               -> HttpResponse
               :features :io
+        'clamp-log-str $ %{} 'CodeEntry (:doc "|Clamp a log string field to max-len characters.")
+          :code $ quote $ defn clamp-log-str (s max-len)
+            if
+              > (.len s) max-len
+              .slice s 0 $ Some max-len
+              , s
+          :schema $ quote $ Fn String Number (-> String)
+          :tags $ #{} :internal
+        'client-error-route $ %{} 'CodeEntry
+          :doc "|Reusable POST /api/client-error route that validates and logs frontend runtime errors under app=<host-app>-web and layer=frontend."
+          :code $ quote $ defn client-error-route ()
+            Route :method (HttpMethod :post) :pattern |/api/client-error :handler $ result-handler $ fn (ctx)
+              fn-type $ Fn WebContext
+                -> $ Result HttpResponse calcit.web.http/ApiError
+                :features :io
+              let?
+                  doc $ read-json-body (:request ctx) 4096
+                  obj $ require-json-object doc
+                  raw-kind $ json-opt-str obj |kind |js_error
+                  raw-msg $ json-opt-str obj |message |unknown
+                  raw-src $ json-opt-str obj |source |
+                  raw-stack $ json-opt-str obj |stack |
+                  raw-url $ json-opt-str obj |url |
+                  raw-ua $ json-opt-str obj |ua |
+                let
+                    req-host $ resolve-request-host $ :request ctx
+                    base-app $ host->app-name req-host
+                    web-app $ str base-app |-web
+                    kind $ clamp-log-str raw-kind 40
+                    err-msg $ clamp-log-str raw-msg 500
+                    err-src $ clamp-log-str raw-src 200
+                    err-stack $ clamp-log-str raw-stack 1500
+                    page-url $ clamp-log-str raw-url 300
+                    ua-str $ clamp-log-str
+                      if (.empty? raw-ua)
+                        .unwrap-or
+                          header (:request ctx) |user-agent
+                          , |
+                        , raw-ua
+                      , 200
+                    log-doc $ JsonValue :object $ {}
+                      |level $ JsonValue :string |error
+                      |layer $ JsonValue :string |frontend
+                      |msg $ JsonValue :string |client_error
+                      |app $ JsonValue :string web-app
+                      |host $ JsonValue :string req-host
+                      |request_id $ JsonValue :string $ :request-id ctx
+                      |kind $ JsonValue :string kind
+                      |error_message $ JsonValue :string err-msg
+                      |error_source $ JsonValue :string err-src
+                      |error_stack $ JsonValue :string err-stack
+                      |page_url $ JsonValue :string page-url
+                      |user_agent $ JsonValue :string ua-str
+                  eprintln $ .to-json log-doc
+                  Result :ok $ no-content-response
+          :schema $ quote $ Fn (-> Route)
+          :tests $ [] $ %{} 'TestEntry (:name |frontend-error-ingestion-and-limits)
+            :code $ quote $ let
+                routes $ [] $ calcit.web.router/client-error-route
+                ok-body $ .to-json $ JsonValue :object
+                  {}
+                    |kind $ JsonValue :string |js_error
+                    |message $ JsonValue :string "|TypeError: undefined is not a function"
+                    |source $ JsonValue :string |index.js:42
+                    |url $ JsonValue :string |https://timegrass.topix.im/
+                ok-req $ HttpRequest :method (HttpMethod :post) :path |/api/client-error :headers
+                  [] (calcit.web.http/make-header |Host |timegrass.topix.im) (calcit.web.http/make-header |content-type |application/json)
+                  , :body $ HttpBody :text ok-body
+                bad-req $ HttpRequest :method (HttpMethod :post) :path |/api/client-error :headers
+                  [] $ calcit.web.http/make-header |Host |timegrass.topix.im
+                  , :body $ HttpBody :text |not-json
+                ok-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes ok-req
+                bad-resp $ .unwrap $ calcit.web.router/serve-http ([]) routes bad-req
+              assert= (assert-type 204 UInt16) (:status ok-resp)
+              assert= (assert-type 400 UInt16) (:status bad-resp)
+            :tags $ #{} :io
         'collect-allowed-methods $ %{} 'CodeEntry
           :doc "|Collect deduplicated uppercase HTTP methods registered for a matching path."
           :code $ quote $ defn collect-allowed-methods (routes path)
@@ -3424,6 +3500,7 @@
                   true |info
                 log-doc $ JsonValue :object $ {}
                   |level $ JsonValue :string lvl
+                  |layer $ JsonValue :string |backend
                   |msg $ JsonValue :string |http_access
                   |app $ JsonValue :string app-name
                   |host $ JsonValue :string host
@@ -3853,7 +3930,7 @@
       :ns $ %{} 'NsEntry $ :code
         quote $ ns calcit.web.router $ :require
           calcit.std.encoding :refer $ url-decode
-          calcit.web.http :refer $ ascii-lower bad-request error-response forbidden header no-content-response not-found method-not-allowed parse-cookies parse-query split-raw-path unauthorized with-error-request-id with-header
+          calcit.web.http :refer $ ascii-lower bad-request error-response forbidden header json-opt-str method-not-allowed no-content-response not-found parse-cookies parse-query read-json-body require-json-object split-raw-path unauthorized with-error-request-id with-header
           calcit.web.auth :refer $ AuthPrincipal buffer->hex open-session verify-jwt-hs256 verify-shared-secret
     'calcit.web.sse $ %{} 'FileEntry
       :defs $ {}
