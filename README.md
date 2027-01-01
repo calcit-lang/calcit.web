@@ -2,7 +2,7 @@
 
 面向 WASI HTTP 0.2（Spin、`wasmtime serve`、wasmCloud）与 Native Wasmtime 自动桥接的纯 Static-Core Calcit Web、路由、可组合中间件、二进制安全 `multipart/form-data` 文件上传、Server-Sent Events（SSE）流式响应、全 REST 受控出站客户端、身份认证（Argon2id / JWT HS256 & EdDSA / ChaCha20-Poly1305 加密会话 Cookie）与 Cron 常量时间密钥守卫框架。
 
-在 <a href="https://repo.calcit-lang.org/calcit-viewer/?repo=calcit-lang/calcit.web" target="_blank" rel="noopener noreferrer">Calcit Viewer</a> 中在线浏览 `calcit.cirru` 源码。
+在 <a href="https://viewer.calcit-lang.org/?repo=calcit-lang/calcit.web" target="_blank" rel="noopener noreferrer">Calcit Viewer</a> 中在线浏览 `calcit.cirru` 源码。
 
 ## 模块状态与契约边界
 
@@ -204,7 +204,6 @@ assert= (Some ({} (|filepath |docs/index.html))) (match-route-pattern |/static/*
 
 let
     create-handler $ result-handler $ fn (ctx)
-      fn-type $ Fn WebContext (-> (Result HttpResponse ApiError)) (:features :io)
       let?
           doc $ read-json-body (:request ctx) 4096
           obj $ require-json-object doc
@@ -216,7 +215,6 @@ let
     routes $ []
       Route :method (HttpMethod :post) :pattern |/api/tasks :handler create-handler
       Route :method (HttpMethod :get) :pattern |/api/tasks/:id :handler $ authed-handler $ fn (ctx principal)
-        fn-type $ Fn WebContext calcit.web.auth/AuthPrincipal (-> (Result HttpResponse ApiError)) (:features :io)
         let?
             id $ or-not-found (route-param ctx |id) "|task not found"
           Result :ok $ ok-json $ JsonValue :object $ {}
